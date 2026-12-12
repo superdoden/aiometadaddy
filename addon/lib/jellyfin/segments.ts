@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import consola from 'consola';
 import { createHash } from 'crypto';
 import { envInt } from '../../utils/envNumber';
@@ -60,14 +62,26 @@ async function fromPublicMetaDb(apiKey: string, lookup: Lookup): Promise<Segment
 
 // Reads need no key; the id is IMDb's and the numbering the show's own.
 async function fromIntroDb(lookup: Lookup): Promise<Segment[]> {
-  if (lookup.kind !== 'episode' || !lookup.imdbId || lookup.season === null || lookup.season === undefined || !lookup.episode) return [];
-  const params = new URLSearchParams({ imdb_id: String(lookup.imdbId), season: String(lookup.season), episode: String(lookup.episode) });
+  const movie = lookup.kind === 'movie';
+  if (!lookup.imdbId || (!movie && (lookup.season === null || lookup.season === undefined || !lookup.episode))) return [];
+  const params = new URLSearchParams(movie
+    ? { imdb_id: String(lookup.imdbId), is_movie: 'true' }
+    : { imdb_id: String(lookup.imdbId), season: String(lookup.season), episode: String(lookup.episode) });
   const response = await httpGet(`${baseUrl('INTRODB_BASE_URL', 'https://api.introdb.app')}/segments?${params.toString()}`, {
     headers: { accept: 'application/json' },
     timeout: envInt('INTRODB_TIMEOUT_MS', 5000, 500),
   });
   if (response.status !== 200) return [];
   const body: any = response.data;
+  // A film has only end credits; an intro row on one sits inside them.
+  if (movie) {
+    const outro = range('Outro', body?.outro?.start_ms, body?.outro?.end_ms);
+    if (!outro) return [];
+    const scene = Number(body?.post_credits?.start_ms);
+    // A scene partway through the credits ends the skip, so it isn't jumped past.
+    if (scene > outro.startMs && scene < outro.endMs) outro.endMs = scene;
+    return [outro];
+  }
   const out: Segment[] = [];
   for (const [key, type] of [['intro', 'Intro'], ['recap', 'Recap'], ['outro', 'Outro']] as Array<[string, SegmentType]>) {
     const segment = range(type, body?.[key]?.start_ms, body?.[key]?.end_ms);
@@ -111,8 +125,9 @@ async function aniSkipQuery(malId: number, episode: number, episodeLength: numbe
     });
     return Array.isArray(response.data?.results) ? response.data.results : [];
   } catch (error: any) {
-    if (error?.response?.status === 404) return [];
-    throw error;
+    // AniSkip answers 404 for an episode it has no markers for.
+    if (error?.response?.status !== 404) throw error;
+    return [];
   }
 }
 
@@ -150,11 +165,11 @@ async function fromAniSkip(lookup: Lookup): Promise<Segment[]> {
 }
 
 /** The MAL entry and episode number an episode id is known under, if any. */
-export async function malEpisodeFor(videoId: string | null): Promise<{ malId: number; malEpisode: number } | null> {
+export async function malEpisodeFor(videoId: string | null, config: any = {}): Promise<{ malId: number; malEpisode: number } | null> {
   if (!videoId) return null;
   const { parseStremioId } = require('./ids');
   const { videoIdAliases } = require('./aliases');
-  const spellings = [videoId, ...(await videoIdAliases(videoId))];
+  const spellings = [videoId, ...(await videoIdAliases(videoId, config))];
   for (const spelling of spellings) {
     const parsed = parseStremioId(spelling);
     if (parsed?.idType !== 'mal' || !parsed.episode) continue;
@@ -186,7 +201,8 @@ export async function segmentsFor(config: any, lookup: Lookup): Promise<Segment[
   const sources = skipSources(config);
   if (!sources.length) return [];
   const pmdbKey: string = config?.apiKeys?.publicmetadb || '';
-  const key = `jf_segments:v4:${sources.join('+')}:${lookup.kind}:${lookup.tmdbId || ''}:${lookup.imdbId || ''}:${lookup.season ?? ''}:${lookup.episode ?? ''}:${lookup.malId ?? ''}:${lookup.malEpisode ?? ''}:${Math.round((lookup.runtimeMs ?? 0) / 1000)}`;
+  // Films are asked of IntroDB from v5, so the empty answers they were cached with before are passed over.
+  const key = `jf_segments:${lookup.kind === 'movie' ? 'v5' : 'v4'}:${sources.join('+')}:${lookup.kind}:${lookup.tmdbId || ''}:${lookup.imdbId || ''}:${lookup.season ?? ''}:${lookup.episode ?? ''}:${lookup.malId ?? ''}:${lookup.malEpisode ?? ''}:${Math.round((lookup.runtimeMs ?? 0) / 1000)}`;
   const ttl = envInt('JELLYFIN_SEGMENTS_TTL', 7 * 24 * 60 * 60, 60);
 
   const data = await cacheWrapGlobal(key, async () => {
@@ -210,6 +226,55 @@ export async function segmentsFor(config: any, lookup: Lookup): Promise<Segment[
   }, ttl, { resultClassifier: classifyResultAllowEmpty });
 
   return Array.isArray(data?.segments) ? data.segments : [];
+}
+
+function runtimeOf(meta: any, descriptor: any): number | null {
+  const video = descriptor.k === 'episode'
+    ? (meta.videos || []).find((v: any) => v?.season === descriptor.s && v?.episode === descriptor.e)
+    : null;
+  const { runtimeTicksFrom } = require('./streams');
+  const ticks = runtimeTicksFrom(video?.runtime ? video : meta);
+  return ticks ? Math.round(ticks / 10000) : null;
+}
+
+/** A film's or an episode's skip markers, from the sources the user turned on, in their order. */
+export async function itemSegments(userUUID: string, config: any, descriptor: any, itemId: string): Promise<Segment[]> {
+  if (!config || (descriptor?.k !== 'movie' && descriptor?.k !== 'episode')) return [];
+  const { fetchMeta } = require('./items');
+  const meta = await fetchMeta(userUUID, descriptor.k === 'movie' ? 'movie' : 'series', descriptor.i);
+  if (!meta) return [];
+  const { stremioIdFor } = require('./ids');
+  const { recallDuration } = require('./streams');
+  return segmentsFor(config, {
+    imdbId: meta._imdbId || meta.imdb_id || null,
+    tmdbId: meta._tmdbId || null,
+    kind: descriptor.k,
+    season: descriptor.k === 'episode' ? descriptor.s ?? null : null,
+    episode: descriptor.k === 'episode' ? descriptor.e ?? null : null,
+    ...(descriptor.k === 'episode' ? await malEpisodeFor(stremioIdFor(descriptor), config) : null),
+    runtimeMs: (await recallDuration(itemId)) ?? runtimeOf(meta, descriptor),
+  });
+}
+
+// Timings are a title's, not a file's: credits that end well short of this file's end were timed on another cut of it.
+function creditsFit(outro: Segment, runtimeMs: number | null): boolean {
+  if (!runtimeMs) return true;
+  return outro.startMs >= runtimeMs / 2 && outro.endMs >= runtimeMs - Math.max(5 * 60_000, runtimeMs * 0.1);
+}
+
+/** Where the end credits start, for someone who counts them as watched, when this file has credits timed for it. */
+export async function creditsStartMs(userUUID: string, config: any, descriptor: any, itemId: string, runtimeMs: number | null): Promise<number | null> {
+  if (config?.jellyfinCreditsWatched !== true) return null;
+  const outro = (await itemSegments(userUUID, config, descriptor, itemId).catch(() => [])).find((segment) => segment.type === 'Outro');
+  return outro && creditsFit(outro, runtimeMs) ? outro.startMs : null;
+}
+
+/** Whether a play stopped here is in the end credits, for someone who counts them as watched. */
+export async function inEndCredits(userUUID: string, config: any, descriptor: any, itemId: string, positionMs: number, runtimeMs: number | null): Promise<boolean> {
+  if (config?.jellyfinCreditsWatched !== true || positionMs <= 0) return false;
+  if (runtimeMs && positionMs < runtimeMs / 2) return false;
+  const startMs = await creditsStartMs(userUUID, config, descriptor, itemId, runtimeMs);
+  return startMs !== null && positionMs >= startMs;
 }
 
 export function segmentId(itemId: string, type: SegmentType): string {

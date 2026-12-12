@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 const express = require("express");
 const favicon = require('serve-favicon');
 const fs = require('fs');
@@ -11,7 +13,7 @@ const addon = express();
 
 const { getCatalog } = require("./lib/getCatalog");
 const { applyCatalogFilters, catalogFiltersActive } = require("./utils/catalogFilters");
-const { cursorKey, resolveStartPage, fillFilteredPage, fillOnce, isEndOfList } = require("./lib/catalogPagination");
+const { cursorKey, cursorAudience, resolveStartPage, fillFilteredPage, fillOnce, isEndOfList, listedTotalOf } = require("./lib/catalogPagination");
 const { registerInProcessRoute } = require("./lib/inProcessRoutes");
 const anilist = require("./lib/anilist");
 const { getSearch } = require("./lib/getSearch");
@@ -21,6 +23,7 @@ const { withTagExclusions } = require("./utils/tagExclusions");
 const { getMeta } = require("./lib/getMeta");
 const { cacheWrapMetaSmart, cacheWrapCatalog, cacheWrapSearch, cacheWrapJikanApi, cacheWrapGlobal, classifyResultAllowEmpty, getCacheHealth, clearCacheHealth, logCacheHealth, stableStringify, deleteKeysByPattern, scanKeys } = require("./lib/getCache");
 const { hasPermission } = require("./lib/authSession");
+const { claimSearch, noteSearchArrival, runClaimedSearch } = require("./lib/searchSupersede");
 const { isOidcConfigured } = require("./lib/oidc");
 const { resolveConfigAccess } = require("./lib/configAccess");
 const managerAccounts = require("./lib/managerAccounts");
@@ -35,7 +38,7 @@ const { stripReleaseAvailabilityForResponse } = require('./utils/releaseAvailabi
 
 const configApi = require('./lib/configApi');
 const database = require('./lib/database');
-const { loadConfigFromDatabase, loadRouteConfig } = require('./lib/configApi');
+const { loadConfigFromDatabase, loadRouteConfig, loadSharedConfig } = require('./lib/configApi');
 const { getTrending } = require("./lib/getTrending");
 const { resolveProxyRatingPosterUrl, parseAnimeCatalogMetaBatch } = require("./utils/parseProps");
 const { extractIdsFromMeta, extractCanonicalIdFromDynamicUpNextId } = require("./utils/metaIds");
@@ -50,7 +53,7 @@ const { isLandscapeCatalogConfig } = require("./utils/catalogPosterShape");
 const { getFavorites, getWatchList } = require("./lib/getPersonalLists");
 const { resolveDynamicTmdbDiscoverParams } = require('./lib/tmdbDiscoverDateTokens');
 const { applyCatalogKeyArgs, applyCatalogKeyStamps, hiddenCatalogGenre } = require('./lib/catalogKeyArgs');
-const { blurImage, convertBannerToBackground } = require('./utils/imageProcessor');
+const { blurImage, convertBannerToBackground, normaliseBannerOptions } = require('./utils/imageProcessor');
 const { getAiTriggerKeyword, applyAiTrigger } = require('./utils/aiSearchTrigger');
 const { TraktClient } = require('./lib/trakt');
 const movielens = require('./lib/movielens');
@@ -67,20 +70,13 @@ const {
   verifyTraktOAuthState,
 } = require('./lib/oauthState');
 const { renderOAuthPage, escapeHtml } = require('./lib/oauthPage');
-const { hasAnyWatchTrackingEnabled } = require('./lib/watchTracking');
+const { hasAnyWatchTrackingEnabled, scrobblesJellyfin } = require('./lib/watchTracking');
 const simklAuth = require('./lib/simkl');
+const { revokeSimklGrant } = require('./lib/accountLinks');
 const { SimklClient } = simklAuth;
-const {
-  createSessionId,
-  deleteDeviceAuthSession,
-  getDeviceAuthSession,
-  registerPoll,
-  saveDeviceAuthSession,
-  widenPollInterval,
-} = require('./lib/deviceAuthSessions');
 const jikan = require('./lib/mal');
 const buildInfo = require('./lib/buildInfo');
-const { clientDistDir, clientIndexPath, publicDir } = require('./lib/runtimePaths');
+const { appRoot, clientDistDir, clientIndexPath, publicDir } = require('./lib/runtimePaths');
 const ADDON_VERSION = buildInfo.version;
 const { withGlobalEpoch } = require('./lib/cacheEpoch');
 const idMapper = require('./lib/id-mapper');
@@ -94,22 +90,6 @@ const TRAKT_OAUTH_STATE_TTL_MS = parseInt(process.env.TRAKT_OAUTH_STATE_TTL_MS |
 const usedAnilistCodes = new Set();
 const ANILIST_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const SIMKL_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-
-// Which Simkl flows this instance offers. PIN needs only a client id, so it is
-// the default when no secret is set.
-function resolveSimklAuthMode() {
-  const configured = String(getSetting('SIMKL_AUTH_MODE') || '').trim().toLowerCase();
-  if (configured === 'pin' || configured === 'oauth' || configured === 'both') {
-    return configured;
-  }
-  if (simklAuth.simklV2Credentials().clientId) return simklAuth.simklV2Credentials().clientSecret ? 'oauth' : 'pin';
-  return getSetting('SIMKL_CLIENT_SECRET') ? 'oauth' : 'pin';
-}
-
-function simklPinEnabled() {
-  const mode = resolveSimklAuthMode();
-  return mode === 'pin' || mode === 'both';
-}
 
 const usedMalCodes = new Set();
 const MAL_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -172,6 +152,22 @@ addon.use((req, res, next) => {
 
 const { readiness } = require('./lib/lifecycle/runtime.js');
 const { createReadinessGate } = require('./lib/lifecycle/readiness.js');
+
+// The license texts and notices travel with every instance, so its users can read them (AGPL-3.0 section 13).
+const LICENSE_FILES = new Set(['LICENSE', 'LICENSE-FSL.md', 'LICENSING.md', 'NOTICE', 'TRADEMARKS.md', 'THIRD_PARTY_NOTICES.txt']);
+addon.get('/licenses/:file', (req, res) => {
+  const file = String(req.params.file);
+  if (!LICENSE_FILES.has(file)) return res.status(404).json({ error: 'Not found' });
+  res.type('text/plain; charset=utf-8');
+  res.sendFile(path.join(appRoot, file), (error) => {
+    if (error && !res.headersSent) res.status(404).json({ error: 'Not found' });
+  });
+});
+
+/** Where this instance's source can be had. An operator running a modified copy points it at their own. */
+function sourceCodeUrl() {
+  return getSetting('SOURCE_CODE_URL') || `https://github.com/cedya77/aiometadata/tree/v${ADDON_VERSION}`;
+}
 
 addon.get('/health/live', (req, res) => {
   res.status(200).json({
@@ -263,7 +259,11 @@ async function testKeysRateLimitMiddleware(req, res, next) {
 
   try {
     const minuteBucket = Math.floor(Date.now() / 60000);
-    const rateKey = `rate-limit:test-keys:${minuteBucket}`;
+    // Each caller has its own allowance, so one cannot use up everyone's.
+    const caller = req.session?.accountId
+      ? `account:${req.session.accountId}`
+      : `address:${require('./lib/authRoutes').clientAddress(req)}`;
+    const rateKey = `rate-limit:test-keys:${caller}:${minuteBucket}`;
     const currentCount = await redis.incr(rateKey);
 
     // First hit in this minute bucket: set a short TTL.
@@ -281,62 +281,9 @@ async function testKeysRateLimitMiddleware(req, res, next) {
   next();
 }
 
-const REDIS_LIMITER_TIMEOUT_MS = 500;
-
-function DEVICE_AUTH_POLL_RATE_LIMIT_PER_MIN() {
-  const parsed = parseInt(getSetting('DEVICE_AUTH_POLL_RATE_LIMIT_PER_MIN'), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 240;
-}
-
 function getManagerSyncHostDelayMs() {
   const parsed = parseInt(getSetting('MANAGER_SYNC_HOST_DELAY_MS'), 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 400;
-}
-
-// Own bucket: a pending code polls every few seconds and would eat the much
-// tighter /api/test-keys budget.
-async function deviceAuthPollRateLimitMiddleware(req, res, next) {
-  if (!redis) {
-    return next();
-  }
-
-  try {
-    const minuteBucket = Math.floor(Date.now() / 60000);
-    // Keyed per caller, the way the config-load limiter is. A single bucket for
-    // the whole instance would let a handful of concurrent authorizations spend
-    // the budget, and would let anyone spend it deliberately: a pending code
-    // polls every few seconds and these routes need no session.
-    const target = (typeof req.query?.sessionId === 'string' && req.query.sessionId)
-      || (typeof req.body?.sessionId === 'string' && req.body.sessionId)
-      || req.session?.accountId
-      || req.ip
-      || 'unknown';
-    const rateKey = `rate-limit:device-auth-poll:${target}:${minuteBucket}`;
-
-    // Bounded: with no Redis listening, ioredis holds a command for the better
-    // part of a minute, and these routes are polled every few seconds. A count
-    // we can't read in time means the request is allowed through.
-    const currentCount = await Promise.race([
-      redis.incr(rateKey),
-      new Promise(resolve => setTimeout(() => resolve(null), REDIS_LIMITER_TIMEOUT_MS).unref()),
-    ]);
-
-    if (currentCount === null) {
-      return next();
-    }
-
-    if (currentCount === 1) {
-      redis.expire(rateKey, 70).catch(() => undefined);
-    }
-
-    if (currentCount > DEVICE_AUTH_POLL_RATE_LIMIT_PER_MIN()) {
-      return res.status(429).json({ error: 'Too many authorization status requests. Please try again shortly.' });
-    }
-  } catch (error) {
-    consola.warn('[Rate Limit] Device auth poll limiter failed, allowing request:', error.message);
-  }
-
-  next();
 }
 
 function CONFIG_LOAD_RATE_LIMIT_PER_MIN() {
@@ -375,7 +322,7 @@ async function configLoadRateLimitMiddleware(req, res, next) {
 
 
 const posterCacheConfig = require('./lib/posterCache/config.js');
-const { buildProxyArtUrl, proxyArtUrlVouched } = require('./lib/posterCache/proxyArt.js');
+const { buildProxyArtUrl, followableFallback, proxyArtUrlVouched } = require('./lib/posterCache/proxyArt.js');
 const { applyMetaArt } = require('./lib/metaArt');
 const { serveStoreResult, servePassThrough, openArtStream } = require('./lib/posterCache/artProxyServe.js');
 
@@ -504,21 +451,6 @@ const getCacheHeaders = function (opts) {
   return headerParts.length > 0 ? headerParts.join(", ") : false;
 };
 
-/** A named viewer's own tags take the place of the install URL's, as on this addon's own server. */
-function tagsAsked(req) {
-  return req.viewerTags ?? req.query.tag;
-}
-
-function withViewerAccounts(config, scoped) {
-  return { ...config, jellyfinAccounts: scoped.jellyfinAccounts, jellyfinAccountOwner: scoped.jellyfinAccountOwner };
-}
-
-/** A request naming nobody here is refused rather than served as yours. */
-function refuseUnknownViewer(res, area, userUUID, name, quiet = false) {
-  consola[quiet ? 'debug' : 'info'](`[${area}] Unknown viewer "${String(name).slice(0, 64)}" for ${userUUID}`);
-  return res.status(404).json({ error: "Unknown viewer" });
-}
-
 /**
  * The filtering an install URL asks for, from the profiles it names and from the raw
  * parameters. One UUID can then serve both an unrestricted and a family install.
@@ -526,10 +458,39 @@ function refuseUnknownViewer(res, area, userUUID, name, quiet = false) {
  * user are coalesced and hand back the same object.
  */
 
+// A household user named by `viewer` brings their own tags, which stand in for the
+// install URL's `tag` for the whole request. Set by the routes once the name is matched.
+// A user without tags of their own leaves the URL's `tag` (and any cap it carries) in force.
+function tagQueryOf(req) {
+  return Array.isArray(req.viewerTags) && req.viewerTags.length > 0 ? req.viewerTags : req.query.tag;
+}
+
+// Hidden tags come only from a household user, never from the install URL.
+function hiddenTagsOf(req) {
+  return Array.isArray(req.viewerHiddenTags) ? req.viewerHiddenTags : [];
+}
+
+function setViewerTags(req, profile) {
+  req.viewerTags = profile.tags;
+  req.viewerHiddenTags = profile.hiddenTags;
+}
+
+function refuseUnknownViewer(res, area, userUUID, name, level = 'info') {
+  const line = `[${area}] Unknown viewer "${String(name).slice(0, 64)}" for ${userUUID}`;
+  if (level === 'debug') consola.debug(line);
+  else consola.info(line);
+  return res.status(404).json({ error: "Unknown viewer" });
+}
+
+/** The stored config, read with the accounts of the household user it was scoped to. */
+function withViewerAccounts(stored, scoped) {
+  return { ...stored, jellyfinAccounts: scoped.jellyfinAccounts, jellyfinAccountOwner: scoped.jellyfinAccountOwner };
+}
+
 function applyRatingOverrides(config, req, userUUID) {
   const rawRating = req.query.contentrating ?? req.query.contentRating;
   const rawUnrated = req.query.unrated;
-  const rawTag = tagsAsked(req);
+  const rawTag = tagQueryOf(req);
   if (rawRating === undefined && rawUnrated === undefined && rawTag === undefined) return config;
 
   const { tags: urlTags } = resolveManifestTags(config, rawTag);
@@ -590,6 +551,9 @@ const respond = function (req, res, data, opts?) {
       if (Array.isArray(req.manifestTags) && req.manifestTags.length > 0) {
         etagContent += ':tags:' + req.manifestTags.map((t) => t.toLowerCase()).join(',');
       }
+      if (Array.isArray(req.manifestHiddenTags) && req.manifestHiddenTags.length > 0) {
+        etagContent += ':hidden:' + req.manifestHiddenTags.map((t) => t.toLowerCase()).join(',');
+      }
 
       const etagHash = crypto.createHash('md5').update(etagContent).digest('hex');
       const etag = `W/"${etagHash}"`;
@@ -644,7 +608,7 @@ const respond = function (req, res, data, opts?) {
   
   // Force aggressive cache control for meta routes (final override)
   if (req.route && req.route.path && (req.route.path.includes('/meta/') || req.route.path.includes('/catalog/'))) {
-    res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
+    res.setHeader('Cache-Control', res.locals.searchSuperseded ? 'no-store' : 'no-cache, must-revalidate, max-age=0');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
   }
@@ -655,7 +619,8 @@ const respond = function (req, res, data, opts?) {
 
   applyImageCachePrefix(data);
 
-  stripReleaseAvailabilityForResponse(data);
+  // Jellyfin's own reads stay in the process and date films by their home release.
+  if (req.params?.forJellyfin !== '1') stripReleaseAvailabilityForResponse(data);
   res.send(data);
 };
 
@@ -679,16 +644,19 @@ const respond = function (req, res, data, opts?) {
       gemini: getSetting('GEMINI_API_KEY'),
       trakt: getSetting('TRAKT_CLIENT_ID'),
       simkl: getSetting('SIMKL_CLIENT_ID') || getSetting('SIMKL_V2_CLIENT_ID'),
-      simklAuthMode: resolveSimklAuthMode(),
       simklV2: Boolean(getSetting('SIMKL_V2_CLIENT_ID')),
+      simklAuthMode: simklAuth.simklAuthMode(),
       simklListMinTTL: parseInt(getSetting('SIMKL_LIST_MIN_TTL'), 10) || 300,
       simklActivitiesTTL: parseInt(getSetting('SIMKL_ACTIVITIES_TTL'), 10) || 1800,
       customDescriptionBlurb: getSetting('CUSTOM_DESCRIPTION_BLURB'),
       addonVersion: ADDON_VERSION,
+      sourceCodeUrl: sourceCodeUrl(),
       hasBuiltInTvdb: !!getSetting('BUILT_IN_TVDB_API_KEY'),
       hasBuiltInTmdb: !!getSetting('BUILT_IN_TMDB_API_KEY'),
       hasBuiltInMdblist: !!getSetting('BUILT_IN_MDBLIST_API_KEY'),
       hasBuiltInGemini: !!getSetting('BUILT_IN_GEMINI_API_KEY'),
+      aiCustomEndpoint: require('./utils/ai-endpoint').isCustomAiEndpoint(),
+      webSearch: require('./utils/webSearch').webSearchInfo(),
       catalogTTL: parseInt(getSetting('CATALOG_TTL') || String(24 * 60 * 60), 10),
       maxCatalogs: parseInt(getSetting('MAX_CATALOGS') || '', 10) || null,
       collectionImportCatalogCap: parseInt(getSetting('COLLECTION_IMPORT_CATALOG_CAP') || '', 10) || 400,
@@ -697,6 +665,11 @@ const respond = function (req, res, data, opts?) {
       simklTrendingPageSizeOptions: resolvedOptions,
       anilistRequiresAuth: require('./utils/anilistAccess').anilistRequiresAuth(),
       jellyfinEnabled: String(getSetting('JELLYFIN_API_ENABLED') || '').trim().toLowerCase() === 'true',
+      jellyfinLiveTv: require('./lib/jellyfin/livetv/gate').liveTvEnabled(),
+      mediaServerWebhooks: require('./lib/mediaServers').mediaServerWebhooksOffered(),
+      notificationLinks: require('./lib/notifications/links').notificationLinksOffered(),
+      notificationEpisodes: require('./lib/notifications/links').episodeLinksOffered(),
+      notificationLinksMax: require('./lib/notifications/links').maxLinks(),
       jellyfinResolveOnOpen: String(getSetting('JELLYFIN_RESOLVE_ON_OPEN') || 'user'),
       jellyfinUpcomingMode: String(getSetting('JELLYFIN_UPCOMING_MODE') || 'user'),
       jellyfinBaseUrl: require('./lib/installUrl').baseUrlFrom(process.env.HOST_NAME, req.get('host')),
@@ -727,6 +700,7 @@ require('./lib/authRoutes').register(addon, {
   rateLimit: configLoadRateLimitMiddleware,
   requireAdmin: requireDashboardAdmin,
 });
+addon.use(require('./lib/dashboardKeySession').attachKeySession);
 
 // --- Jellyfin API ---
 require('./lib/jellyfin').register(addon, {
@@ -745,6 +719,17 @@ addon.post("/api/config/load/:userUUID", configLoadRateLimitMiddleware, configAp
 addon.put("/api/config/update/:userUUID", configApi.updateConfig.bind(configApi));
 addon.get('/api/config/is-trusted/:uuid', configApi.isTrusted.bind(configApi));
 addon.post("/api/test-keys", testKeysRateLimitMiddleware, configApi.testApiKeys);
+// Only the instance's own endpoint is asked, never an address from the request.
+addon.post("/api/ai/models", testKeysRateLimitMiddleware, async (req, res) => {
+  const { isCustomAiEndpoint, listEndpointModels } = require('./utils/ai-endpoint');
+  if (!isCustomAiEndpoint()) return res.status(404).json({ error: 'This instance uses OpenRouter' });
+  const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim().slice(0, 500) : '';
+  try {
+    res.json({ models: await listEndpointModels(apiKey) });
+  } catch (error: any) {
+    res.status(502).json({ error: `The AI endpoint did not list its models: ${String(error?.message || error).slice(0, 200)}` });
+  }
+});
 
 // --- Trakt OAuth Routes ---
 addon.get("/api/auth/trakt/authorize", async (req, res) => {
@@ -1096,6 +1081,9 @@ addon.post("/api/movielens/sync/:userUUID", async (req, res) => {
           nextAllowedInSeconds: result.nextAllowedInSeconds,
         });
       }
+      if (result.reason === 'in-progress') {
+        return res.status(409).json({ error: "A MovieLens sync is already running for this account." });
+      }
       return res.status(400).json({ error: `MovieLens sync could not run (${result.reason || 'unknown'}).` });
     }
     consola.info(`[MovieLens] Sync for ${userUUID}: sent ${result.sent || 0} ratings, MovieLens reports ${result.successCount || 0} new`);
@@ -1132,8 +1120,12 @@ addon.post("/api/movielens/lists/:userUUID", async (req, res) => {
   }
 });
 
-// Saves a new Simkl access token and returns the token ID the user pastes into
-// their config. Used by both the OAuth callback and the PIN flow.
+/**
+ * Stores a Simkl token for a Simkl user, reusing the token id that user
+ * already has, and repoints configs that named the user's older token ids.
+ * Used by both OAuth callbacks and the code sign-in. Returns the token id, or
+ * null when the token could not be saved.
+ */
 async function persistSimklToken(user, accessToken, v2Tokens = null) {
   const refreshToken = v2Tokens?.refresh_token || '';
   const expiresAt = v2Tokens ? Date.now() + v2Tokens.expires_in * 1000 : 0;
@@ -1164,6 +1156,7 @@ async function persistSimklToken(user, accessToken, v2Tokens = null) {
   }
 
   if (!saved) {
+    consola.error(`[Simkl OAuth] Could not save the token for user ${user.username}`);
     return null;
   }
 
@@ -1186,12 +1179,126 @@ async function persistSimklToken(user, accessToken, v2Tokens = null) {
   return tokenId;
 }
 
-function revokeSimklGrant(token) {
-  const { clientId, clientSecret } = simklAuth.simklV2Credentials();
-  if (!clientId || !token) return;
-  simklAuth.revokeSimklV2Token(clientId, clientSecret, token)
-    .catch((error) => consola.debug(`[Simkl] Could not revoke a replaced grant: ${error?.message}`));
+// --- Simkl code sign-in (PIN / device flow) ---
+const {
+  createDeviceAuthSession,
+  getDeviceAuthSession,
+  saveDeviceAuthSession,
+  deleteDeviceAuthSession,
+  pollTooSoon,
+  widenPollGap,
+  deviceAuthRateLimit,
+} = require('./lib/deviceAuth');
+
+const SIMKL_PIN_NOT_ENABLED = 'Simkl PIN authentication is not enabled on this instance.';
+const SIMKL_PIN_NOT_CONFIGURED = 'Simkl is not configured on this instance. The instance owner needs to set SIMKL_CLIENT_ID.';
+
+/** The client id a new code is requested with: the V2 app when one is configured, else the V1 app. */
+function simklCodeFlowClient() {
+  const v2ClientId = simklAuth.simklV2Credentials().clientId;
+  if (v2ClientId) return { v2: true, clientId: v2ClientId };
+  const v1ClientId = String(process.env.SIMKL_CLIENT_ID || '').trim();
+  return v1ClientId ? { v2: false, clientId: v1ClientId } : null;
 }
+
+addon.post("/api/auth/simkl/pin", deviceAuthRateLimit, async (req, res) => {
+  if (!simklAuth.simklCodeFlowOffered()) {
+    return res.status(404).json({ error: SIMKL_PIN_NOT_ENABLED });
+  }
+  const client = simklCodeFlowClient();
+  if (!client) {
+    return res.status(500).json({ error: SIMKL_PIN_NOT_CONFIGURED });
+  }
+
+  try {
+    const code = client.v2
+      ? await simklAuth.requestSimklV2DeviceCode(client.clientId)
+      : await simklAuth.requestSimklPin(client.clientId);
+    const sessionId = createDeviceAuthSession('simkl', code);
+    res.json({
+      sessionId,
+      userCode: code.userCode,
+      verificationUrl: code.verificationUrl,
+      interval: code.interval,
+      expiresIn: code.expiresIn,
+    });
+  } catch (error) {
+    consola.error("[Simkl PIN] Could not request a PIN:", error);
+    res.status(500).json({
+      error: simklAuth.isUserSafeError(error) ? error.message : "Failed to request a Simkl PIN. Please try again.",
+    });
+  }
+});
+
+addon.get("/api/auth/simkl/pin/status", deviceAuthRateLimit, async (req, res) => {
+  if (!simklAuth.simklCodeFlowOffered()) {
+    return res.status(404).json({ error: SIMKL_PIN_NOT_ENABLED });
+  }
+  if (!simklCodeFlowClient()) {
+    return res.status(500).json({ error: SIMKL_PIN_NOT_CONFIGURED });
+  }
+
+  try {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
+    const session = await getDeviceAuthSession('simkl', sessionId);
+    if (!session) {
+      return res.status(404).json({ status: 'expired' });
+    }
+
+    // Answered here so a fast poller never reaches Simkl sooner than it allows.
+    if (pollTooSoon(session)) {
+      return res.json({ status: 'pending' });
+    }
+    session.lastPolledAt = Date.now();
+    saveDeviceAuthSession(sessionId, session);
+
+    // A session started before V2 was switched on finishes on V1.
+    const v2ClientId = simklAuth.simklV2Credentials().clientId;
+    const v1ClientId = String(process.env.SIMKL_CLIENT_ID || '').trim();
+    const result = session.deviceCode && v2ClientId
+      ? await simklAuth.pollSimklV2DeviceToken(v2ClientId, session.deviceCode)
+      : await simklAuth.pollSimklPin(v1ClientId, session.userCode);
+
+    if (result.status === 'slow_down') {
+      widenPollGap(session);
+      saveDeviceAuthSession(sessionId, session);
+      return res.json({ status: 'slow_down' });
+    }
+    if (result.status === 'expired') {
+      deleteDeviceAuthSession(sessionId);
+      return res.json({ status: 'expired' });
+    }
+    if (result.status !== 'authorized') {
+      return res.json({ status: 'pending' });
+    }
+
+    const userClientId = result.tokens ? v2ClientId : v1ClientId;
+    const user = await new SimklClient(userClientId).getMe(result.accessToken);
+    const tokenId = await persistSimklToken(user, result.accessToken, result.tokens || null);
+    if (!tokenId) {
+      // The session stays, so the next poll can try storing the token again.
+      return res.status(500).json({ error: "Simkl authorized the connection, but this server could not store the token. Please try again." });
+    }
+
+    deleteDeviceAuthSession(sessionId);
+    res.json({ status: 'authorized', tokenId, username: user.username });
+  } catch (error) {
+    consola.error("[Simkl PIN] Status check failed:", error);
+    res.status(500).json({ error: "Failed to check the Simkl authorization status." });
+  }
+});
+
+addon.post("/api/auth/simkl/pin/cancel", async (req, res) => {
+  try {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+    const session = await getDeviceAuthSession('simkl', sessionId);
+    if (session) deleteDeviceAuthSession(sessionId);
+    res.json({ cancelled: Boolean(session) });
+  } catch (error) {
+    consola.error("[Simkl PIN] Cancel failed:", error);
+    res.status(500).json({ error: "Failed to cancel the Simkl authorization." });
+  }
+});
 
 function simklRedirectUri() {
   return normalizeRedirectUri(process.env.SIMKL_REDIRECT_URI || `${process.env.HOST_NAME}/api/auth/simkl/callback`);
@@ -1283,7 +1390,6 @@ addon.get("/api/auth/simkl/callback", async (req, res) => {
     const user = await simklClient.getMe(tokens.access_token);
     
     const tokenId = await persistSimklToken(user, tokens.access_token);
-    
     if (!tokenId) {
       return res.status(500).send(renderOAuthPage({
         provider: 'simkl',
@@ -1369,11 +1475,8 @@ addon.post("/api/auth/trakt/disconnect", async (req, res) => {
       return res.status(404).json({ error: "User config not found" });
     }
     
-    // Delete OAuth token from database if it exists
-    if (config.apiKeys?.traktTokenId) {
-      await database.deleteOAuthToken(config.apiKeys.traktTokenId);
-      delete config.apiKeys.traktTokenId;
-    }
+    const released = config.apiKeys?.traktTokenId;
+    if (released) delete config.apiKeys.traktTokenId;
     
     // Remove Trakt user info
     delete config.traktUser;
@@ -1393,6 +1496,9 @@ addon.post("/api/auth/trakt/disconnect", async (req, res) => {
     
     // Invalidate config cache
     configCache.del(userUUID);
+
+    // Released once this configuration no longer names it, and only if no other does.
+    if (released) await require('./lib/accountLinks').releaseFieldToken('traktTokenId', released);
     
     // `removed` says exactly what this disconnect took out, so a page holding
     // unsaved edits can apply the same removals instead of adopting the whole
@@ -1402,156 +1508,6 @@ addon.post("/api/auth/trakt/disconnect", async (req, res) => {
     consola.error("[Trakt] Disconnect error:", error);
     res.status(500).json({ error: "Failed to disconnect Trakt" });
   }
-});
-
-// Drops a pending session so a cancelled code doesn't linger until it expires.
-// Knowing the session id is the only thing needed, same as polling it.
-async function handleDeviceAuthCancel(req, res, provider) {
-  try {
-    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
-    const session = await getDeviceAuthSession(sessionId, provider);
-    if (session) {
-      await deleteDeviceAuthSession(sessionId);
-    }
-    res.json({ cancelled: !!session });
-  } catch (error) {
-    consola.error(`[${provider}] Failed to cancel the authorization session:`, error);
-    res.status(500).json({ error: "Failed to cancel the authorization" });
-  }
-}
-
-// --- Simkl PIN (device) Routes ---
-// No client secret and no reachable callback URL needed, so these work on
-// private instances where the OAuth flow can't.
-addon.post("/api/auth/simkl/pin", deviceAuthPollRateLimitMiddleware, async (req, res) => {
-  try {
-    if (!simklPinEnabled()) {
-      return res.status(404).json({ error: "Simkl PIN authentication is not enabled on this instance." });
-    }
-
-    const v2ClientId = simklAuth.simklV2Credentials().clientId;
-    if (v2ClientId) {
-      const device = await simklAuth.requestSimklDeviceCode(v2ClientId);
-      const sessionId = createSessionId();
-      await saveDeviceAuthSession(sessionId, {
-        provider: 'simkl',
-        userCode: device.user_code,
-        deviceCode: device.device_code,
-        expiresAt: Date.now() + device.expires_in * 1000,
-        pollIntervalMs: device.interval * 1000,
-        lastPolledAt: 0,
-      });
-      return res.json({
-        sessionId,
-        userCode: device.user_code,
-        verificationUrl: device.verification_url,
-        interval: device.interval,
-        expiresIn: device.expires_in,
-      });
-    }
-
-    const clientId = getSetting('SIMKL_CLIENT_ID');
-    if (!clientId) {
-      return res.status(500).json({ error: "Simkl is not configured. Please set the SIMKL_CLIENT_ID environment variable." });
-    }
-
-    const simklClient = new SimklClient(clientId);
-    const pin = await simklClient.requestPin();
-
-    const sessionId = createSessionId();
-    const expiresAt = Date.now() + pin.expires_in * 1000;
-    await saveDeviceAuthSession(sessionId, {
-      provider: 'simkl',
-      userCode: pin.user_code,
-      expiresAt,
-      pollIntervalMs: pin.interval * 1000,
-      lastPolledAt: 0,
-    });
-
-    res.json({
-      sessionId,
-      userCode: pin.user_code,
-      verificationUrl: pin.verification_url,
-      interval: pin.interval,
-      expiresIn: pin.expires_in,
-    });
-  } catch (error) {
-    consola.error("[Simkl PIN] Failed to request a PIN:", error);
-    res.status(500).json({ error: error?.expose ? error.message : "Failed to request a Simkl PIN" });
-  }
-});
-
-addon.get("/api/auth/simkl/pin/status", deviceAuthPollRateLimitMiddleware, async (req, res) => {
-  try {
-    if (!simklPinEnabled()) {
-      return res.status(404).json({ error: "Simkl PIN authentication is not enabled on this instance." });
-    }
-
-    const v2ClientId = simklAuth.simklV2Credentials().clientId;
-    const clientId = v2ClientId || getSetting('SIMKL_CLIENT_ID');
-    if (!clientId) {
-      return res.status(500).json({ error: "Simkl is not configured. Please set the SIMKL_CLIENT_ID environment variable." });
-    }
-
-    const sessionIdParam = Array.isArray(req.query.sessionId) ? req.query.sessionId[0] : req.query.sessionId;
-    const sessionId = typeof sessionIdParam === 'string' ? sessionIdParam : '';
-
-    // The session id stays in the browser that started the flow, so guessing the
-    // short user code isn't enough to claim the token.
-    const session = await getDeviceAuthSession(sessionId, 'simkl');
-    if (!session) {
-      return res.status(404).json({ status: 'expired' });
-    }
-
-    // Simkl asks callers to respect the interval it handed out, so polls that
-    // arrive early are answered without bothering it.
-    if (!await registerPoll(sessionId, session)) {
-      return res.json({ status: 'pending' });
-    }
-
-    // A session started before V2 was switched on still finishes on V1.
-    const onV2 = Boolean(session.deviceCode && v2ClientId);
-    const simklClient = new SimklClient(onV2 ? v2ClientId : getSetting('SIMKL_CLIENT_ID'));
-    const poll = onV2
-      ? await simklAuth.pollSimklDeviceCode(v2ClientId, session.deviceCode)
-      : await simklClient.pollPin(session.userCode);
-
-    if (poll.status === 'pending') {
-      return res.json({ status: 'pending' });
-    }
-
-    if (poll.status === 'slow_down') {
-      await widenPollInterval(sessionId, session);
-      return res.json({ status: 'slow_down' });
-    }
-
-    if (poll.status === 'expired') {
-      await deleteDeviceAuthSession(sessionId);
-      return res.json({ status: 'expired' });
-    }
-
-    const accessToken = poll.tokens ? poll.tokens.access_token : poll.access_token;
-    const user = await simklClient.getMe(accessToken);
-    const tokenId = await persistSimklToken(user, accessToken, poll.tokens || null);
-
-    if (!tokenId) {
-      // Session left in place: storing the token is the only thing that failed,
-      // so the next poll can try again rather than making the user start over.
-      return res.status(500).json({ error: "Simkl authorized the connection, but this server could not store the token." });
-    }
-
-    await deleteDeviceAuthSession(sessionId);
-
-    consola.info(`[Simkl PIN] Connected user ${user.username} - tokenId: ${tokenId}`);
-    res.json({ status: 'authorized', tokenId, username: user.username });
-  } catch (error) {
-    consola.error("[Simkl PIN] Status check failed:", error);
-    res.status(500).json({ error: "Failed to check the Simkl PIN status" });
-  }
-});
-
-addon.post("/api/auth/simkl/pin/cancel", async (req, res) => {
-  await handleDeviceAuthCancel(req, res, 'simkl');
 });
 
 addon.post("/api/auth/simkl/disconnect", async (req, res) => {
@@ -1816,6 +1772,43 @@ addon.get("/api/mdblist/lists/top", async (req, res) => {
   }
 });
 
+// Proxy: Get MDBList's official lists. Their numeric ids collide with user lists, so callers key them by slug.
+addon.get("/api/mdblist/lists/official", async (req, res) => {
+  try {
+    const apikey = resolveMdblistKey(req.query.apikey);
+    if (!apikey) {
+      return res.status(400).json({ error: "apikey is required" });
+    }
+
+    const url = `https://api.mdblist.com/lists/official?apikey=${apikey}`;
+    const payload = await cacheWrapGlobal(
+      mdblistCacheKey(['lists', 'official'], apikey),
+      async () => {
+        // ?mediatype= answers each list under its per-media name, which the split catalogs are named after.
+        const perMedia = (mediatype) => makeRateLimitedMDBListRequest(`${url}&mediatype=${mediatype}`, apikey, `MDBList Proxy - Get Official Lists (${mediatype})`)
+          .then(r => (Array.isArray(r.data) ? r.data : []))
+          .catch(() => []);
+        const [response, movies, shows] = await Promise.all([
+          makeRateLimitedMDBListRequest(url, apikey, 'MDBList Proxy - Get Official Lists'),
+          perMedia('movie'),
+          perMedia('show'),
+        ]);
+        const nameFor = (lists, slug) => lists.find(l => l?.slug === slug)?.name;
+        return (Array.isArray(response.data) ? response.data : []).map(list => ({
+          ...list,
+          names: { movie: nameFor(movies, list.slug), show: nameFor(shows, list.slug) },
+        }));
+      },
+      mdblistListCacheTtl()
+    );
+    res.json(payload);
+  } catch (error) {
+    consola.error("[MDBList Proxy] Error fetching official lists:", error.message);
+    const status = error.response?.status || 500;
+    res.status(status).json({ error: error.message || "Failed to fetch official lists" });
+  }
+});
+
 // Proxy: Get a list's items, poster URLs included.
 // Declared above /:username/:listname, which would otherwise swallow this path.
 addon.get("/api/mdblist/lists/:listId/items", async (req, res) => {
@@ -2048,6 +2041,22 @@ addon.get("/api/tmdb/discover/providers", async (req, res) => {
     consola.error("[TMDB Discover] Error fetching providers:", error.message);
     const status = error.response?.status || 500;
     return res.status(status).json({ error: error.message || "Failed to fetch TMDB discover providers" });
+  }
+});
+
+// How many TMDB keywords an exclusion pattern such as `christmas*` fits, read from the keyword export.
+addon.get("/api/tmdb/keyword-pattern", async (req, res) => {
+  const { isKeywordPattern, keywordPatternProblem, keywordPatternRegex } = require('./utils/keywordPatterns');
+  const pattern = String(req.query.pattern || '').trim();
+  if (!isKeywordPattern(pattern)) return res.status(400).json({ error: "pattern must contain *" });
+  const problem = keywordPatternProblem(pattern);
+  if (problem) return res.json({ pattern, valid: false, problem });
+  try {
+    const { previewTmdbKeywordPattern } = require('./lib/tmdb-keyword-index');
+    return res.json({ pattern, valid: true, ...(await previewTmdbKeywordPattern(keywordPatternRegex(pattern))) });
+  } catch (error) {
+    consola.warn('[TMDB Keywords] Pattern preview failed:', error.message);
+    return res.json({ pattern, valid: true, count: null, sample: [] });
   }
 });
 
@@ -3273,7 +3282,7 @@ addon.get("/api/recommendations/status", async (req: any, res: any) => {
 
     const { collectWatchedRows, isWatched, resolveSources, trackerAvailability, runAsProfile }: any = require('./utils/recommendations/history');
     const { summarise }: any = require('./utils/recommendations/rows');
-    const { resolveProvider }: any = require('./utils/recommendations/provider');
+    const { resolveProvider, instanceGeminiKey }: any = require('./utils/recommendations/provider');
     const { profileCacheKey }: any = require('./utils/recommendations/profile');
     const { readGlobalCache }: any = require('./lib/getCache');
 
@@ -3297,9 +3306,11 @@ addon.get("/api/recommendations/status", async (req: any, res: any) => {
         provider: chosen ? { provider: chosen.provider, model: chosen.model } : null,
         counts: summarise(rows, require('./utils/recommendations/rows').tuningFrom(viewerConfig)),
         profile: profile ? { summary: profile.summary, builtAt: profile.builtAt, builtFrom: profile.builtFrom } : null,
+        // Only while the settings in front of the user still search through an engine here.
+        webSearchFailure: chosen?.webSource ? await require('./utils/webSearch').lastWebSearchFailure('recommendations', userUUID) : null,
       };
     });
-    return res.json({ ...report, profiles });
+    return res.json({ ...report, profiles, instanceGemini: !!instanceGeminiKey() });
   } catch (error: any) {
     consola.withTag('Recommendations').warn(`Status failed: ${error.message}`);
     return res.status(500).json({ error: "Could not read recommendation status" });
@@ -4378,11 +4389,13 @@ addon.post("/api/integrations/credential", async (req, res) => {
       setAccountKey(config, profile, provider, tokenId);
       if (card.accounts[ACCOUNT_SERVICES[provider].master] === undefined) card.accounts[ACCOUNT_SERVICES[provider].master] = true;
     } else {
+      const previous = config.apiKeys?.[mapping.field];
+      if (previous && previous !== tokenId) replaced = previous;
       config.apiKeys = { ...(config.apiKeys || {}), [mapping.field]: tokenId };
     }
     await database.saveUserConfig(userUUID, access.passwordHash, config);
     configCache.del(userUUID);
-    if (replaced) await require('./lib/accountLinks').releaseTokenIfUnused(provider, replaced, provider === 'simkl' ? revokeSimklGrant : undefined);
+    if (replaced) await require('./lib/accountLinks').releaseFieldToken(mapping.field, replaced, profile && provider === 'simkl' ? revokeSimklGrant : undefined);
     require('./lib/jellyfin/watched').warmChangedSources(userUUID, before, config);
     res.json({ success: true, field: mapping.field, tokenId });
   } catch (error) {
@@ -4399,9 +4412,11 @@ async function hydraReinstall(instanceUrl: string, apiKey: string, addonUrl: str
   const { httpPost } = require('./utils/httpClient');
   const target = `${managerAccounts.normalizeInstanceUrl(instanceUrl)}/hydra/reinstall`;
   try {
+    const guard = require('./utils/outboundGuard');
     const response = await httpPost(target, { addonUrl }, {
       headers: { 'X-API-Key': apiKey },
-      timeout: 15000
+      timeout: 15000,
+      ...guard.addonRequest(guard.addonFetchMaxBytes(), 30000)
     });
     if (typeof response.data === 'string') {
       consola.warn(`[AIOManager Proxy] Non-JSON response from ${target} (status ${response.status}); this instance does not expose the Hydra API, reinstall was not processed`);
@@ -4409,6 +4424,9 @@ async function hydraReinstall(instanceUrl: string, apiKey: string, addonUrl: str
     }
     return { ok: true, status: 200, data: response.data ?? { success: true } };
   } catch (error: any) {
+    if (require('./utils/outboundGuard').isRefusedDestination(error)) {
+      return { ok: false, status: 400, error: 'That address is on a private network, which this server reads from only when its admin lists the host in OUTBOUND_ALLOWED_PRIVATE_HOSTS' };
+    }
     const upstreamStatus = error.response?.status;
     let upstreamData = error.response?.data;
     if (typeof upstreamData === 'string') {
@@ -4605,7 +4623,8 @@ addon.get("/api/aiomanager/status", async (req, res) => {
 
   try {
     const { httpGet } = require('./utils/httpClient');
-    const response = await httpGet(`${instanceUrl.replace(/\/+$/, '')}/hydra/status`, { timeout: 10000 });
+    const guard = require('./utils/outboundGuard');
+    const response = await httpGet(`${instanceUrl.replace(/\/+$/, '')}/hydra/status`, { timeout: 10000, ...guard.addonRequest(guard.addonFetchMaxBytes(), 20000) });
     // Releases without Hydra answer the SPA catch-all, so HTML means unsupported.
     if (typeof response.data === 'string' || !response.data?.capabilities) {
       return res.json({ supported: false });
@@ -4868,11 +4887,18 @@ addon.get("/stremio/:userUUID/manifest.json", async function (req, res) {
         
         const { profileForViewer, scopeConfigToProfile } = require('./lib/jellyfin/profiles');
         const profile = profileForViewer(config, userUUID, req.query.viewer);
-        if (profile === undefined) return refuseUnknownViewer(res, 'Manifest', userUUID, req.query.viewer);
-        if (profile?.tags.length) req.viewerTags = profile.tags;
+        if (profile === undefined) {
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Access-Control-Allow-Headers', '*');
+            return refuseUnknownViewer(res, 'Manifest', userUUID, req.query.viewer);
+        }
+        if (profile) setViewerTags(req, profile);
+        // Only which catalogs are listed follows the user's accounts; the rest is the stored config's.
+        const viewerConfig = profile?.id ? scopeConfigToProfile(config, userUUID, profile.id) : undefined;
 
-        const { tags, unknown: unknownTags } = resolveManifestTags(config, tagsAsked(req));
+        const { tags, unknown: unknownTags } = resolveManifestTags(config, tagQueryOf(req));
         req.manifestTags = tags;
+        req.manifestHiddenTags = hiddenTagsOf(req);
         // The cap itself applies to catalog and search requests, not to the manifest.
         // It is resolved here anyway so an install URL can be checked before it is used.
         const installFilters = resolveInstallFilters(config, {
@@ -4890,14 +4916,16 @@ addon.get("/stremio/:userUUID/manifest.json", async function (req, res) {
         if (unknownTags.length > 0) {
             consola.warn(`[Manifest] User ${userUUID} asked for ${unknownTags.join(', ')}, which no catalog is tagged with`);
         }
-        const viewer = profile?.id ? scopeConfigToProfile(config, userUUID, profile.id) : undefined;
-        const manifest = await getManifest(config, { tags, userUUID, viewer });
+        const manifest = await getManifest(config, { tags, hiddenTags: hiddenTagsOf(req), userUUID, ...(viewerConfig ? { viewerConfig } : {}) });
             if (!manifest) {
                 res.setHeader('Access-Control-Allow-Origin', '*');
                 res.setHeader('Access-Control-Allow-Headers', '*');
                 return res.status(500).send({ err: "Failed to build manifest." });
             }
-            
+        if (manifest.resources?.includes('player')) {
+            require('./lib/stremioEventStatus').noteManifest(userUUID, profile?.id ?? '');
+        }
+
         // Pass config to request object for ETag generation
         req.userConfig = config;
         
@@ -4964,23 +4992,25 @@ function withCatalogCriticRatings(metas: any[], config: any, req: any): Promise<
 }
 
 const catalogRoute = async function (req, res) {
+  noteSearchArrival(req);
   const { userUUID, type, id, extra } = req.params;
-  // `viewerConfig` is set only for a named viewer and `accountOwner` only by the Jellyfin server's reads, never from the request.
+  // Handed over by viewerCatalogRoute for a named household user, never from the request.
   const storedConfig = req.viewerConfig ?? await loadRouteConfig(userUUID);
 
   if (!storedConfig) {
     return res.status(404).send({ error: "User configuration not found" });
   }
   const { viewerConfigFor } = require('./lib/accounts');
+  // Set only by the Jellyfin server's in-process reads, never from the request.
   const config = applyRatingOverrides(viewerConfigFor(storedConfig, req.params.accountOwner, id), req, userUUID);
   config.userUUID = userUUID;
+  const { tags: requestTags } = resolveManifestTags(storedConfig, tagQueryOf(req));
 
   {
     const { collectionCatalogMetas, isCollectionCatalogId } = require('./lib/collectionBuilder/aiostreamsCollections');
     if (isCollectionCatalogId(id)) {
       const skip = parseInt(new URLSearchParams(extra || '').get('skip') || '0', 10) || 0;
-      const { tags } = resolveManifestTags(storedConfig, tagsAsked(req));
-      const metas = await collectionCatalogMetas(userUUID, config, tags, id, skip);
+      const metas = await collectionCatalogMetas(userUUID, config, { show: requestTags, hide: hiddenTagsOf(req) }, id, skip);
       if (!metas) return res.status(404).send({ error: "Collection not found" });
       req.userConfig = config;
       return respond(req, res, { metas: await withCatalogCriticRatings(metas, config, req) });
@@ -5173,7 +5203,7 @@ const catalogRoute = async function (req, res) {
     catalogPageSize = parseInt(process.env.MAL_PAGE_SIZE || '25');
   } else if (cleanId === 'anilist.trending' || cleanId.startsWith('anilist.discover')) {
     catalogPageSize = 50;
-  } else if (cleanId.startsWith('simkl.watchlist.') || cleanId.startsWith('simkl.list.') || cleanId.startsWith('simkl.upnext') || cleanId.startsWith('simkl.dvd.') || cleanId.startsWith('simkl.trending.') || cleanId.startsWith('simkl.recipe.') || cleanId.startsWith('stremthru.') || cleanId.startsWith('mdblist.') || cleanId.startsWith('custom.') || cleanId.startsWith('trakt.') || cleanId.startsWith('anilist.') || cleanId.startsWith('letterboxd.') || cleanId.startsWith('movielens.') || cleanId.startsWith('lumiere.') || cleanId.startsWith('aiom.watchlist.') || cleanId.startsWith('recommendations.') || (cleanId.startsWith('tvdb.') && !cleanId.startsWith('tvdb.collection.'))) {
+  } else if (cleanId.startsWith('simkl.watchlist.') || cleanId.startsWith('simkl.list.') || cleanId.startsWith('simkl.upnext') || cleanId.startsWith('simkl.dvd.') || cleanId.startsWith('simkl.trending.') || cleanId.startsWith('simkl.recipe.') || cleanId.startsWith('stremthru.') || cleanId.startsWith('mdblist.') || cleanId.startsWith('custom.') || cleanId.startsWith('trakt.') || cleanId.startsWith('anilist.') || cleanId.startsWith('letterboxd.') || cleanId.startsWith('movielens.') || cleanId.startsWith('lumiere.') || cleanId.startsWith('aiom.watchlist.') || cleanId.startsWith('recommendations.') || cleanId.startsWith('publicmetadb.list.') || cleanId.startsWith('publicmetadb.public.') || cleanId === 'publicmetadb.watchlist' || (cleanId.startsWith('tvdb.') && !cleanId.startsWith('tvdb.collection.'))) {
     catalogPageSize = parseInt(process.env.CATALOG_LIST_ITEMS_SIZE || '20');
   } else {
     catalogPageSize = 20;
@@ -5302,15 +5332,25 @@ const catalogRoute = async function (req, res) {
       } else {
         // Use search-specific cache wrapper
         const searchKey = `${cleanId}:${originalSearchId}:${searchType}:${stableStringify(searchExtraArgs)}`;
+        const claim = searchPage === 1 && req.params.forJellyfin !== '1'
+          ? claimSearch(req, id, actualType, String(searchExtraArgs.search ?? ''))
+          : null;
 
-        responseData = await cacheWrapSearch(userUUID, searchKey, async () => {
+        const outcome = await runClaimedSearch(claim, () => cacheWrapSearch(userUUID, searchKey, async () => {
           const searchResult = await getSearch(cleanId, searchType, language, searchExtraArgs, config);
           if (searchResult.error) {
             consola.error(`[SEARCH] ${cleanId} failed: ${searchResult.error}`);
             return { metas: [], error: searchResult.error };
           }
-          return { metas: searchResult.metas || [] };
-        }, searchEngine, cacheOptions);
+          return { metas: searchResult.metas || [], ...(searchResult.webSearchFailed ? { webSearchFailed: searchResult.webSearchFailed } : {}) };
+        }, searchEngine, cacheOptions));
+        if (outcome.skipped) {
+          consola.debug(`[Search] Stopped "${searchExtraArgs.search}" (${id}), the client typed past it or disconnected`);
+          res.locals.searchSuperseded = true;
+          responseData = { metas: [] };
+        } else {
+          responseData = outcome.value;
+        }
       }
       } else if (cleanId.startsWith('custom.') || cleanId.startsWith('stremthru.')) {
       const { genre: genreName } = extraArgs;
@@ -5381,7 +5421,9 @@ const catalogRoute = async function (req, res) {
             break;
           }
       }
-      return { metas: metas || [], ...(ended ? { endOfList: true } : {}) };
+      // Copied out of the array here because the page is cached as JSON, which drops it.
+      const listed = listedTotalOf(metas);
+      return { metas: metas || [], ...(ended ? { endOfList: true } : {}), ...(listed !== undefined ? { listed } : {}) };
     };
 
     const keyForPage = (page) => {
@@ -5401,9 +5443,9 @@ const catalogRoute = async function (req, res) {
     } else if (catalogFiltersActive({ config, catalogConfig, cleanId })) {
       const { accountOwner } = require('./lib/accounts');
       const { viewerProfile } = require('./lib/jellyfin/viewer');
-      const filteredFor = [viewerProfile() || accountOwner(config), config._ratingOverride, ...resolveManifestTags(storedConfig, tagsAsked(req)).tags]
-        .filter(Boolean).join('|');
-      const key = cursorKey(userUUID, cleanId, actualType, genreName, filteredFor);
+      // Each audience pages through its own filtered list, so it keeps its own positions.
+      const audience = cursorAudience(viewerProfile() || accountOwner(config), config._ratingOverride, requestTags);
+      const key = cursorKey(userUUID, cleanId, actualType, genreName, audience);
       const skipValue = legacySkip || 0;
       // Deduped here rather than after, so what a page serves, and so where the
       // next one starts, is the same whether it is filled for this request or on
@@ -5584,11 +5626,6 @@ const catalogRoute = async function (req, res) {
 
     if (req.params.forJellyfin === '1' && Array.isArray(responseData?.metas)) responseData.pageSize = catalogPageSize;
 
-    if (config.trailerProvider === 'addon' && req.params.forJellyfin !== '1' && Array.isArray(responseData?.metas)) {
-      const { applyTrailerAddonWithin } = require('./lib/trailerProjection');
-      await applyTrailerAddonWithin(responseData.metas, config, envInt('TRAILER_ADDON_CATALOG_WAIT_MS', 1500, 0));
-    }
-
     const isSearchCatalog = cleanId === 'search' || cleanId === 'people_search' || cleanId === 'gemini.search';
     if (isLandscapeCatalogConfig(config, catalogConfig) && !isSearchCatalog && req.params.forJellyfin !== '1' && Array.isArray(responseData?.metas)) {
       for (const meta of responseData.metas) {
@@ -5612,6 +5649,26 @@ const catalogRoute = async function (req, res) {
       }
     }
 
+    // The search answered without the web: its results stay, led by a notice saying why. A copy, since a response
+    // can be shared between requests waiting on the same search.
+    if ((responseData as any)?.webSearchFailed) {
+      const { noticeMeta, showsNotices } = require('./lib/errorNotice');
+      const { webSearchFailed, ...rest } = responseData as any;
+      responseData = showsNotices(config) && Array.isArray(rest.metas)
+        ? { ...rest, metas: [noticeMeta({ title: 'Web search unavailable', description: `${webSearchFailed} This search ran without the web.` }, actualType === 'series' ? 'series' : 'movie'), ...rest.metas] }
+        : rest;
+    }
+
+    // The source's count of the whole list is for Jellyfin reads only.
+    if (req.params.forJellyfin !== '1' && responseData && typeof responseData === 'object' && 'listed' in responseData) {
+      const { listed: _listed, ...withoutListed } = responseData as any;
+      responseData = withoutListed;
+    }
+
+    if (req.params.forJellyfin !== '1' && Array.isArray(responseData?.metas)) {
+      await require('./lib/trailerProjection').applyAddonTrailersToList(responseData.metas, config);
+    }
+
     if (Array.isArray(responseData?.metas)) {
       const metas = await withCatalogCriticRatings(responseData.metas, config, req);
       if (metas !== responseData.metas) responseData = { ...responseData, metas };
@@ -5625,38 +5682,45 @@ const catalogRoute = async function (req, res) {
     return res.status(500).send("Internal Server Error");
   }
 };
-/** A read naming its household user, as watch state does, gets that user's history and accounts rows;
- *  a read naming nobody here is refused rather than served as yours. */
-const catalogRouteForViewer = async function (req, res) {
+// A read naming a household user is answered as that user: their tags, their
+// history and picks, their own accounts. Only the public route comes through here.
+const viewerCatalogRoute = async function (req, res) {
+  noteSearchArrival(req);
+  const { userUUID, id } = req.params;
   const named = req.query.viewer;
-  if (named === undefined || named === '') return catalogRoute(req, res);
-  const { userUUID } = req.params;
-  const storedConfig = await loadRouteConfig(userUUID);
-  if (!storedConfig) return catalogRoute(req, res);
+  if (named === undefined || named === null || (typeof named === 'string' && !named.trim())) return catalogRoute(req, res);
 
-  const { profileForViewer, profileKey, scopeConfigToProfile } = require('./lib/jellyfin/profiles');
-  const profile = profileForViewer(storedConfig, userUUID, named);
-  if (profile === undefined) return refuseUnknownViewer(res, 'Catalog', userUUID, named, true);
+  const stored = await loadRouteConfig(userUUID).catch(() => null);
+  if (!stored) return catalogRoute(req, res);
+
+  const { profileForViewer, scopeConfigToProfile, profileKey } = require('./lib/jellyfin/profiles');
+  const profile = profileForViewer(stored, userUUID, named);
+  if (profile === undefined) return refuseUnknownViewer(res, 'Catalog', userUUID, named, 'debug');
   if (!profile) return catalogRoute(req, res);
-  if (profile.tags.length) req.viewerTags = profile.tags;
+
+  setViewerTags(req, profile);
   if (!profile.id) return catalogRoute(req, res);
 
-  const { accountOwner, catalogEntryFor, servesCatalog } = require('./lib/accounts');
-  const scoped = scopeConfigToProfile(storedConfig, userUUID, profile.id);
-  if (!servesCatalog(scoped, catalogEntryFor(storedConfig, req.params.id))) {
-    req.userConfig = storedConfig;
+  const { accountOwner, servesCatalog } = require('./lib/accounts');
+  const scoped = scopeConfigToProfile(stored, userUUID, profile.id);
+  const viewerConfig = withViewerAccounts(stored, scoped);
+
+  const bareId = String(id).replace(/_(movie|series|anime|all)$/, '');
+  const entry = (Array.isArray(stored.catalogs) ? stored.catalogs : []).find((c) => c?.id === bareId) ?? { id: bareId };
+  if (!servesCatalog(scoped, entry)) {
+    req.userConfig = viewerConfig;
     return respond(req, res, { metas: [] });
   }
 
-  req.viewerConfig = withViewerAccounts(storedConfig, scoped);
-  const { noteAccountOwner, noteProfile, runInViewerScope } = require('./lib/jellyfin/viewer');
+  const { runInViewerScope, noteProfile, noteAccountOwner } = require('./lib/jellyfin/viewer');
   return runInViewerScope(false, () => {
     noteProfile(profileKey(scoped));
     noteAccountOwner(accountOwner(scoped));
+    req.viewerConfig = viewerConfig;
     return catalogRoute(req, res);
   });
 };
-addon.get("/stremio/:userUUID/catalog/:type/:id{/:extra}.json", catalogRouteForViewer);
+addon.get("/stremio/:userUUID/catalog/:type/:id{/:extra}.json", viewerCatalogRoute);
 registerInProcessRoute('catalog', "/stremio/:userUUID/catalog/:type/:id{/:extra}.json", catalogRoute);
 // --- Meta Route (with enhanced caching) ---
 const metaRoute = async function (req, res) {
@@ -5691,11 +5755,11 @@ const metaRoute = async function (req, res) {
     if (stremioId.startsWith(COLLECTION_META_PREFIX)) {
       const { profileForViewer, scopeConfigToProfile } = require('./lib/jellyfin/profiles');
       const profile = profileForViewer(config, userUUID, req.query.viewer);
-      if (profile === undefined) return refuseUnknownViewer(res, 'Meta', userUUID, req.query.viewer, true);
-      if (profile?.tags.length) req.viewerTags = profile.tags;
-      const view = profile?.id ? withViewerAccounts(config, scopeConfigToProfile(config, userUUID, profile.id)) : config;
-      const { tags } = resolveManifestTags(config, tagsAsked(req));
-      const meta = await collectionMeta(userUUID, view, tags, stremioId);
+      if (profile === undefined) return refuseUnknownViewer(res, 'Meta', userUUID, req.query.viewer, 'debug');
+      if (profile) setViewerTags(req, profile);
+      const viewerConfig = profile?.id ? withViewerAccounts(config, scopeConfigToProfile(config, userUUID, profile.id)) : config;
+      const { tags } = resolveManifestTags(config, tagQueryOf(req));
+      const meta = await collectionMeta(userUUID, viewerConfig, { show: tags, hide: hiddenTagsOf(req) }, stremioId);
       if (!meta) return res.status(404).send({ error: "Collection not found" });
       req.userConfig = config;
       return respond(req, res, { meta });
@@ -5907,7 +5971,8 @@ addon.post(["/stremio/:userUUID/watch_state/push/:type/:id.json", "/stremio/:use
   // a 5xx would have the sender retrying it for a day.
   let config;
   try {
-    config = await loadConfigFromDatabase(userUUID);
+    const stored = await loadSharedConfig(userUUID);
+    config = stored ? { ...stored } : null;
   } catch {
     config = null;
   }
@@ -5915,21 +5980,28 @@ addon.post(["/stremio/:userUUID/watch_state/push/:type/:id.json", "/stremio/:use
     return res.status(404).json({ error: "User configuration not found" });
   }
 
-  if (!config.playbackReporting) {
+  if (!scrobblesJellyfin(config)) {
     consola.debug(`[Playback] Reporting is off for ${userUUID}, dropping ${type}/${id}`);
     return res.status(404).json({ error: "Playback reporting is not enabled" });
   }
 
-  const { configForViewer } = require('./lib/jellyfin/profiles');
+  const { configForViewer, profileForViewer } = require('./lib/jellyfin/profiles');
   const named = req.body?.viewer ?? req.query.viewer;
   const viewer = configForViewer(config, userUUID, named);
   if (!viewer) return refuseUnknownViewer(res, 'Playback', userUUID, named);
 
   try {
-    const { handlePlaybackReport } = require('./lib/playbackHandler');
-    const { runAsAccountOwner } = require('./lib/jellyfin/viewer');
-    const { accountOwner } = require('./lib/accounts');
-    const outcome = await runAsAccountOwner(accountOwner(viewer), () => handlePlaybackReport(type, id, req.body, viewer, userUUID));
+    const { acceptPushedEvent, senderClient } = require('./lib/jellyfin/pushedPlays');
+    const outcome = await acceptPushedEvent({
+      userUUID,
+      viewer,
+      profileId: profileForViewer(config, userUUID, named)?.id ?? null,
+      type,
+      id,
+      body: req.body,
+      client: senderClient(req.get('user-agent')),
+      source: 'watchState',
+    });
     if (outcome.status === 204) {
       return res.status(204).end();
     }
@@ -5937,6 +6009,97 @@ addon.post(["/stremio/:userUUID/watch_state/push/:type/:id.json", "/stremio/:use
   } catch (error) {
     consola.error(`[Playback] Failed to handle ${type}/${id}: ${error.message}`);
     return res.status(500).json({ error: "Failed to record playback" });
+  }
+});
+
+// --- Media server webhooks (Plex, Jellyfin, Emby) ---
+// One private link per configuration takes every server's payload. Plex always
+// sends a multipart form, Emby can; Jellyfin's plugin and Emby otherwise send JSON.
+addon.post("/webhooks/media-server/:userUUID/:key", async function (req, res) {
+  const { userUUID, key } = req.params;
+  try {
+    const { readMultipartJson } = require('./lib/mediaServers/multipart');
+    const payload = req.is('multipart/form-data') ? await readMultipartJson(req) : req.body;
+    const { receiveWebhook } = require('./lib/mediaServers/intake');
+    const result = await receiveWebhook(String(userUUID), String(key), payload);
+    if (result.status === 204) return res.status(204).end();
+    return res.status(result.status).json({ error: result.error || 'Rejected' });
+  } catch (error) {
+    consola.warn(`[MediaServer] Unreadable webhook for ${userUUID}: ${error.message}`);
+    return res.status(400).json({ error: 'Unreadable webhook' });
+  }
+});
+
+/** The configuration a dashboard request may read: its signed-in owner's, or one opened with its password. */
+async function configForDashboard(req, userUUID) {
+  if (await require('./lib/configAccess').holdsConfig(req, userUUID)) return (await database.getUserConfig(userUUID).catch(() => null)) ?? {};
+  const password = req.body?.password;
+  return password ? database.verifyUserAndGetConfig(userUUID, String(password)) : null;
+}
+
+addon.post("/api/media-server/:userUUID/status", configLoadRateLimitMiddleware, async function (req, res) {
+  const userUUID = String(req.params.userUUID);
+  try {
+    const config = await configForDashboard(req, userUUID);
+    if (!config) {
+      return res.status(401).json({ error: 'Sign in or enter the configuration password to read the media server status' });
+    }
+    const { viewerByName } = require('./lib/jellyfin/profiles');
+    const { readStatus } = require('./lib/mediaServers/status');
+    const status = await readStatus(userUUID, (name) => Boolean(viewerByName(config, userUUID, name)));
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(status);
+  } catch (error) {
+    consola.error(`[MediaServer] Failed to read the status for ${userUUID}: ${error.message}`);
+    return res.status(500).json({ error: 'Failed to read the media server status' });
+  }
+});
+
+// --- Notification links (Discord, Alexa through Voice Monkey, any JSON receiver) ---
+addon.post("/api/notifications/:userUUID/status", configLoadRateLimitMiddleware, async function (req, res) {
+  const userUUID = String(req.params.userUUID);
+  try {
+    const config = await configForDashboard(req, userUUID);
+    if (!config) return res.status(401).json({ error: 'Sign in or enter the configuration password to read your links' });
+    const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).filter((id) => typeof id === 'string').slice(0, 20);
+    const { readLinkStatus } = require('./lib/notifications/status');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ links: await readLinkStatus(userUUID, ids) });
+  } catch (error) {
+    consola.error(`[Notifications] Failed to read the link status for ${userUUID}: ${error.message}`);
+    return res.status(500).json({ error: 'Failed to read the link status' });
+  }
+});
+
+const { LRUCache: NotificationTestCounter } = require('lru-cache');
+const notificationTests = new NotificationTestCounter({ max: 10000, ttl: 60 * 1000 });
+
+// Sends one sample message on a link as the editor holds it, saved or not, and reports the receiver's answer.
+addon.post("/api/notifications/:userUUID/test", configLoadRateLimitMiddleware, async function (req, res) {
+  const userUUID = String(req.params.userUUID);
+  try {
+    const { notificationLinksOffered, readLink, linkProblem } = require('./lib/notifications/links');
+    if (!notificationLinksOffered()) return res.status(404).json({ error: 'Notification links are turned off on this server' });
+    const config = await configForDashboard(req, userUUID);
+    if (!config) return res.status(401).json({ error: 'Sign in or enter the configuration password to send a test' });
+    const tests = (notificationTests.get(userUUID) ?? 0) + 1;
+    notificationTests.set(userUUID, tests, { noUpdateTTL: true });
+    if (tests > 10) return res.status(429).json({ error: 'That is a lot of tests; try again in a minute' });
+
+    const link = readLink({ ...req.body?.link, id: 'dashboard-test', createdAt: Date.now() });
+    if (!link) return res.status(400).json({ error: 'That link is not complete yet' });
+    const problem = linkProblem(link);
+    if (problem) return res.status(400).json({ error: problem });
+    const { sampleMessage } = require('./lib/notifications/sample');
+    const message = await sampleMessage(userUUID, config, link, typeof req.body?.event === 'string' ? req.body.event : null);
+    if (!message) return res.status(400).json({ error: 'This link takes no events yet' });
+    const { attempt } = require('./lib/notifications/deliver');
+    const result = await attempt(link, message);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ ok: result.ok, code: result.code, detail: result.detail, event: message.event });
+  } catch (error) {
+    consola.error(`[Notifications] Test for ${userUUID} failed: ${error.message}`);
+    return res.status(500).json({ error: 'The test could not be sent' });
   }
 });
 
@@ -5951,7 +6114,7 @@ addon.get("/stremio/:userUUID/watch_state/pull.json", async function (req, res) 
   } catch {
     config = null;
   }
-  if (!config || !config.playbackReporting) {
+  if (!config || !scrobblesJellyfin(config)) {
     return res.status(404).json({ error: "Watch state is not enabled" });
   }
 
@@ -5970,6 +6133,86 @@ addon.get("/stremio/:userUUID/watch_state/pull.json", async function (req, res) 
   } catch (error) {
     consola.error(`[Watch State] Failed to build the pull for ${userUUID}: ${error.message}`);
     return res.status(500).json({ error: "Failed to read watch state" });
+  }
+});
+
+// --- Stremio player and library events ---
+// Stremio does not wait for or read the answer, so it is given before the work.
+function stremioEventRoute(resource) {
+  return async function (req, res) {
+    const { userUUID, type, id, extra } = req.params;
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Cache-Control', 'no-store');
+
+    let stored;
+    try {
+      stored = await loadSharedConfig(userUUID);
+    } catch {
+      stored = null;
+    }
+    if (!stored) return res.json({ success: false });
+
+    const { profileForViewer } = require('./lib/jellyfin/profiles');
+    const profile = profileForViewer(stored, userUUID, req.query.viewer);
+    if (profile === undefined) return refuseUnknownViewer(res, 'Stremio', userUUID, req.query.viewer);
+
+    const { runInViewerScope } = require('./lib/jellyfin/viewer');
+    const { clientRequest, loadConfig } = require('./lib/jellyfin/context');
+    const { PLAY_SOURCES } = require('./lib/playSources');
+    const viewerReq = clientRequest(userUUID, profile?.id ?? null, PLAY_SOURCES.stremio.client);
+    return runInViewerScope(false, async () => {
+      const { syncsStremioLibrary } = require('./lib/watchTracking');
+      const { parseStremioEvent, stremioEventTarget, stremioEventKey, stremioEventSlot, isRepeatEvent, runInOrder, titleType, clientPlayOf, clientMarkOf } = require('./lib/stremioEvents');
+      const config = await loadConfig(viewerReq).catch(() => null);
+      const event = config && PLAY_SOURCES.stremio.scrobbles(config) ? parseStremioEvent(resource, type, id, extra) : null;
+      if (!event) return res.json({ success: false });
+      res.json({ success: true });
+
+      require('./lib/stremioEventStatus').noteEvent(userUUID, profile?.id ?? '');
+      const { viewerScope } = require('./lib/playbackHandler');
+      const scope = viewerScope(userUUID, config);
+      if (isRepeatEvent(scope, stremioEventTarget(event), stremioEventKey(event))) return;
+
+      runInOrder(`${scope}|${stremioEventSlot(event)}`, async () => {
+        const playstate = require('./lib/jellyfin/playstate');
+        if (event.resource === 'player') {
+          const play = clientPlayOf(event);
+          return play ? playstate.recordClientPlay(viewerReq, play, 'stremio') : undefined;
+        }
+        if (event.action === 'watched' || event.action === 'unwatched') {
+          const mark = clientMarkOf(event);
+          return mark ? playstate.recordClientMark(viewerReq, mark, 'stremio') : undefined;
+        }
+        if (!syncsStremioLibrary(config)) return;
+        const { setWatchlisted } = require('./lib/jellyfin/watchlist');
+        await setWatchlisted(userUUID, config, { k: event.type, t: titleType(event.metaId, event.type), i: event.metaId }, event.action === 'libraryAdd');
+      }).catch((error) => consola.error(`[Stremio] ${resource} ${type}/${id} failed: ${error.message}`));
+    });
+  };
+}
+addon.get("/stremio/:userUUID/player/:type/:id/:extra.json", stremioEventRoute('player'));
+addon.get("/stremio/:userUUID/library/:type/:id/:extra.json", stremioEventRoute('library'));
+
+// When each install link last fetched a manifest declaring the Stremio events, and last sent one.
+addon.post("/api/stremio/:userUUID/event-status", configLoadRateLimitMiddleware, async function (req, res) {
+  const userUUID = String(req.params.userUUID);
+  const password = req.body?.password;
+  try {
+    const owns = await require('./lib/configAccess').holdsConfig(req, userUUID);
+    const verified = !owns && password ? await database.verifyUserAndGetConfig(userUUID, String(password)) : null;
+    if (!owns && !verified) {
+      return res.status(401).json({ error: 'Sign in or enter the configuration password to read the Stremio status' });
+    }
+    const config = verified ?? (await database.getUserConfig(userUUID).catch(() => null));
+    const { listProfiles } = require('./lib/jellyfin/profiles');
+    const { readStatus } = require('./lib/stremioEventStatus');
+    const links = await readStatus(userUUID, listProfiles(config, userUUID).map((profile) => profile.id ?? ''));
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ links });
+  } catch (error) {
+    consola.error(`[Stremio] Failed to read the event status for ${userUUID}: ${error.message}`);
+    return res.status(500).json({ error: "Failed to read the Stremio status" });
   }
 });
 
@@ -6288,10 +6531,12 @@ addon.get("/api/proxy-manifest", async function (req, res) {
     return res.status(400).json({ error: 'Invalid url parameter' });
   }
 
+  const guard = require('./utils/outboundGuard');
   try {
     const { httpGet } = require('./utils/httpClient');
     const manifestData = await httpGet(url, {
-      timeout: 10000
+      timeout: 10000,
+      ...guard.addonRequest(guard.addonFetchMaxBytes(), 20000)
     });
 
     let data = manifestData.data;
@@ -6308,6 +6553,12 @@ addon.get("/api/proxy-manifest", async function (req, res) {
     res.setHeader('Content-Type', 'application/json');
     res.json(data);
   } catch (error) {
+    if (guard.isRefusedDestination(error)) {
+      return res.status(400).json({ error: 'That address is on a private network, which this server reads from only when its admin lists the host in OUTBOUND_ALLOWED_PRIVATE_HOSTS' });
+    }
+    if (guard.isResponseTooLarge(error)) {
+      return res.status(502).json({ error: 'That link answered with more than this server reads (ADDON_FETCH_MAX_MB)' });
+    }
     consola.error(`[Proxy Manifest] Failed to fetch manifest from ${url}:`, error.message);
     res.status(error.response?.status || 500).json({ 
       error: error.message || 'Failed to fetch manifest' 
@@ -6386,7 +6637,8 @@ function warnRefusedOrigin(context, message) {
 const handlePosterProxy = async function (req, res) {
   const { type, id } = req.params;
   const { fallback, lang, key, url: customUrl, sig } = req.query;
-  const sendFallback = () => (fallback ? res.redirect(302, fallback) : res.status(404).end());
+  const followable = followableFallback(fallback, req.query.fsig);
+  const sendFallback = () => (followable ? res.redirect(302, followable) : res.status(404).end());
   if (!key && !customUrl) {
     return sendFallback();
   }
@@ -6453,9 +6705,10 @@ addon.get("/poster/:type/:id", handlePosterProxy);
 function streamArtWithFallback(assetName) {
   return async function (req, res) {
     const { id } = req.params;
-    const { fallback, url: customUrl, sig } = req.query;
+    const { url: customUrl, sig } = req.query;
+    const followable = followableFallback(req.query.fallback, req.query.fsig);
     if (!customUrl) {
-      return res.redirect(302, fallback || '');
+      return followable ? res.redirect(302, followable) : res.status(404).end();
     }
     const bypassed = posterCacheConfig.isBypassed(customUrl);
     // A property of the URL, not of whether we are storing it — see handlePosterProxy.
@@ -6495,8 +6748,8 @@ function streamArtWithFallback(assetName) {
       } else {
         consola.debug(`Art proxy miss for ${assetName} ${id}: ${error.message}`);
       }
-      if (fallback) {
-        return res.redirect(302, fallback);
+      if (followable) {
+        return res.redirect(302, followable);
       }
       res.status(404).end();
     }
@@ -6562,15 +6815,14 @@ addon.get("/api/image/banner-to-background", async function (req, res) {
   if (!imageUrl) { return res.status(400).send('Image URL not provided'); }
   
   try {
-    // Parse options from query parameters
-    const options = {
-      width: parseInt(req.query.width) || 1920,
-      height: parseInt(req.query.height) || 1080,
-      blur: parseFloat(req.query.blur) || 0,
-      brightness: parseFloat(req.query.brightness) || 1,
-      contrast: parseFloat(req.query.contrast) || 1,
-      position: req.query.position || 'center' // Add position parameter
-    };
+    const options = normaliseBannerOptions({
+      width: parseInt(req.query.width),
+      height: parseInt(req.query.height),
+      blur: parseFloat(req.query.blur),
+      brightness: parseFloat(req.query.brightness),
+      contrast: parseFloat(req.query.contrast),
+      position: typeof req.query.position === 'string' ? req.query.position : undefined,
+    });
     
     res.setHeader('Content-Type', 'image/jpeg');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -6768,18 +7020,89 @@ addon.use('/configure', express.static(clientDistDir, { setHeaders: setClientDis
 addon.use(express.static(publicDir));
 addon.use(express.static(clientDistDir, { setHeaders: setClientDistCacheHeaders }));
 
+addon.get(require('./lib/dashboardApp').DASHBOARD_APP_MANIFEST, (req, res) => {
+  const manifest = require('./lib/dashboardApp').dashboardAppManifest(req.query);
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.type('application/manifest+json').send(JSON.stringify(manifest));
+});
+
+addon.get(require('./lib/dashboardApp').OWN_PAGE_APP_MANIFEST, (req, res) => {
+  const manifest = require('./lib/dashboardApp').ownPageAppManifest(req.query);
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.type('application/manifest+json').send(JSON.stringify(manifest));
+});
+
+// A configuration's own Jellyfin page: the same app, opened on its own shell.
+addon.get("/api/own-page/status", (req, res) => {
+  res.json(require('./lib/jellyfin/ownPage').ownPageStatus());
+});
+
+addon.post("/api/own-page/:userUUID/session", (req, res, next) => require('./lib/jellyfin/ownPage').ownPageAddressLimit(req, res, next), async (req, res) => {
+  try {
+    const outcome = await require('./lib/jellyfin/ownPage').startSession(req, String(req.params.userUUID), req.body?.password);
+    res.status(outcome.status).json(outcome.body);
+  } catch (error) {
+    consola.error('[Own Page] Sign-in failed:', error);
+    res.status(500).json({ error: 'The sign-in could not be checked' });
+  }
+});
+
+addon.get("/api/own-page/:userUUID/profiles", (req, res, next) => require('./lib/jellyfin/ownPage').ownPageAddressLimit(req, res, next), async (req, res) => {
+  try {
+    const ownPage = require('./lib/jellyfin/ownPage');
+    const outcome = await ownPage.sessionProfiles(req.headers[ownPage.OWN_PAGE_HEADER], String(req.params.userUUID));
+    res.status(outcome.status).json(outcome.body);
+  } catch (error) {
+    consola.error('[Own Page] Profiles failed:', error);
+    res.status(500).json({ error: 'The profiles could not be read' });
+  }
+});
+
+addon.post("/api/own-page/:userUUID/unlock", (req, res, next) => require('./lib/jellyfin/ownPage').ownPageAddressLimit(req, res, next), async (req, res) => {
+  try {
+    const ownPage = require('./lib/jellyfin/ownPage');
+    const outcome = await ownPage.unlockProfile(req.headers[ownPage.OWN_PAGE_HEADER], String(req.params.userUUID), req.body?.profile, req.body?.pin);
+    res.status(outcome.status).json(outcome.body);
+  } catch (error) {
+    consola.error('[Own Page] Unlock failed:', error);
+    res.status(500).json({ error: 'The PIN could not be checked' });
+  }
+});
+
+addon.get(["/jellyfin-page/:userUUID", "/jellyfin-page/:userUUID/{*page}"], (req, res) => {
+  try {
+    const { ownPageAppHead, DASHBOARD_APP_THEME } = require('./lib/dashboardApp');
+    const html = fs.readFileSync(clientIndexPath, 'utf8')
+      .replace(/<title>.*?<\/title>/, '<title>Your viewing page</title>')
+      .replace(/\s*<link rel="apple-touch-icon"[^>]*>/, '')
+      .replace(/<meta name="theme-color" content="[^"]*"/, `<meta name="theme-color" content="${DASHBOARD_APP_THEME}"`)
+      .replace('</head>', `    ${ownPageAppHead(String(req.params.userUUID))}\n  <script>window.OWN_PAGE_MODE = true;</script>\n</head>`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('html').send(html);
+  } catch (error) {
+    consola.error('[Own Page] Page failed:', error);
+    res.status(500).send('The page could not be loaded');
+  }
+});
+
 // Dedicated Dashboard Page Route
-addon.get("/dashboard", (req, res) => {
+addon.get(["/dashboard", "/dashboard/{*page}"], (req, res) => {
   // Serve the same HTML but with dashboard-specific handling
   try {
     let html = fs.readFileSync(clientIndexPath, 'utf8');
-    
+
     // Inject dashboard-specific meta tags and title
     html = html.replace(
       /<title>.*?<\/title>/,
       '<title>AIO Metadata Dashboard</title>'
     );
-    
+
+    const { dashboardAppHead, DASHBOARD_APP_THEME } = require('./lib/dashboardApp');
+    html = html
+      .replace(/\s*<link rel="apple-touch-icon"[^>]*>/, '')
+      .replace(/<meta name="theme-color" content="[^"]*"/, `<meta name="theme-color" content="${DASHBOARD_APP_THEME}"`)
+      .replace('</head>', `    ${dashboardAppHead(req.path, req.query)}\n</head>`);
+
     // Add dashboard-specific script to auto-navigate to dashboard
     html = html.replace(
       '</head>',
@@ -6803,11 +7126,6 @@ addon.get("/dashboard", (req, res) => {
     consola.error('Error serving dashboard page:', error);
     res.status(500).send('Error loading dashboard');
   }
-});
-
-// Dashboard with trailing slash
-addon.get("/dashboard/", (req, res) => {
-  res.redirect('/dashboard');
 });
 
 addon.get('/api/config/addon-info', (req, res) => {
@@ -7067,6 +7385,45 @@ addon.delete('/api/config/delete-user/:userUUID', async (req, res) => {
       error: 'Failed to delete user account',
       details: error.message 
     });
+  }
+});
+
+// --- Change the configuration password ---
+const CONFIG_PASSWORD_MIN = 6;
+const CONFIG_PASSWORD_MAX = 200;
+// Forgets this device for the configuration; the configuration and its password are untouched.
+addon.delete('/api/config/session/:userUUID', async (req, res) => {
+  await require('./lib/configSession').closeConfigSession(req, res, String(req.params.userUUID || ''));
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ signedOut: true });
+});
+
+addon.post('/api/config/change-password/:userUUID', configLoadRateLimitMiddleware, async (req, res) => {
+  const userUUID = String(req.params.userUUID || '');
+  const { currentPassword, newPassword } = req.body || {};
+  const next = typeof newPassword === 'string' ? newPassword : '';
+  if (!userUUID) return res.status(400).json({ error: 'User UUID is required' });
+  if (next.length < CONFIG_PASSWORD_MIN || next.length > CONFIG_PASSWORD_MAX) {
+    return res.status(400).json({ error: `The new password needs ${CONFIG_PASSWORD_MIN} to ${CONFIG_PASSWORD_MAX} characters` });
+  }
+  try {
+    // An account that owns the configuration needs no password, as for every other change to it. A device
+    // kept signed in does: it may use the configuration, not take it over.
+    const accountId = req.session?.accountId;
+    const ownedByAccount = Boolean(accountId) && (await database.ownsConfig(accountId, userUUID));
+    const current = typeof currentPassword === 'string' && currentPassword ? currentPassword : null;
+    const access = ownedByAccount || (current && (await database.verifyUserAndGetConfig(userUUID, current)));
+    if (!access) return res.status(401).json({ error: 'The current password is not right' });
+    const configSession = require('./lib/configSession');
+    const remembered = await configSession.rememberedConfigSession(req, userUUID);
+    if (!(await database.setUserPassword(userUUID, next))) return res.status(404).json({ error: 'User not found' });
+    // Every other device signed in with the old password is signed out; this one stays.
+    if (remembered !== null) await configSession.openConfigSession(req, res, userUUID, remembered).catch(() => undefined);
+    consola.info(`[Config] Password changed for ${userUUID}; its Jellyfin sign-ins were ended`);
+    return res.json({ success: true });
+  } catch (error) {
+    consola.error(`[Config] Changing the password of ${userUUID} failed:`, error);
+    return res.status(500).json({ error: 'Failed to change the password' });
   }
 });
 
@@ -7340,10 +7697,13 @@ async function describeSelfDemotion(req, key, proposedValue, confirmed) {
   return null;
 }
 
+// A Jellyfin tab route: an administrator as before, or a configuration's own page as far as `access` reaches.
+const jellyfinRoute = (access) => require('./lib/jellyfin/ownPage').ownPageGuard(access, requireDashboardAdmin);
+
 function requireDashboardAdmin(req, res, next) {
   // A signed-in administrator needs no key. ADMIN_KEY stays the way in when the
   // identity provider is unreachable or SSO was never set up.
-  if (hasPermission(req, 'admin')) {
+  if (hasPermission(req, 'admin') || req.adminKeySession) {
     return next();
   }
 
@@ -7399,10 +7759,47 @@ addon.get("/api/dashboard/config", (req, res) => {
   }
 });
 
+// Answers from the sign-in cookie, so no cached copy may stand in for another sign-in.
+addon.use('/api/dashboard/auth', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Vary', 'Cookie');
+  next();
+});
+
 // Lightweight auth check endpoint - verifies admin key without loading heavy data
 addon.get("/api/dashboard/auth/check", requireDashboardAdmin, (req, res) => {
   // If we get here, the admin key is valid (requireDashboardAdmin passed)
   res.json({ authenticated: true });
+});
+
+// Trades the admin key for a session cookie, kept across restarts of the browser when asked to remember.
+addon.post("/api/dashboard/auth/session", async (req, res) => {
+  const adminKey = process.env.ADMIN_KEY;
+  if (!adminKey) {
+    return res.status(401).json({ error: 'Unauthorized', message: 'ADMIN_KEY environment variable must be configured to access the dashboard with a key.' });
+  }
+  const key = typeof req.body?.key === 'string' ? req.body.key : '';
+  if (!key || key !== adminKey) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    await require('./lib/dashboardKeySession').openKeySession(req, res, key, req.body?.remember === true);
+    res.json({ authenticated: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not sign in, try again' });
+  }
+});
+
+addon.delete("/api/dashboard/auth/session", async (req, res) => {
+  await require('./lib/dashboardKeySession').closeKeySession(req, res);
+  res.json({ signedOut: true });
+});
+
+addon.post("/api/dashboard/auth/sessions/close-all", requireDashboardAdmin, async (req, res) => {
+  try {
+    await require('./lib/dashboardKeySession').closeAllKeySessions(req, res);
+    res.json({ signedOut: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not sign out every device, try again' });
+  }
 });
 
 // Note: Admin authentication is now applied per-route instead of globally
@@ -8227,158 +8624,8 @@ addon.get("/api/dashboard/content", requireAuthUnlessGuestMode, (req, res) => {
   }
 });
 
-addon.get("/api/dashboard/jellyfin", requireDashboardAdmin, async (req, res) => {
-  try {
-    res.json(await require('./lib/jellyfin/dashboard').dashboardOverview());
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to fetch Jellyfin playback data' });
-  }
-});
-
-addon.get("/api/dashboard/jellyfin/search", requireDashboardAdmin, async (req, res) => {
-  try {
-    res.json(await require('./lib/jellyfin/dashboard').dashboardSearch(String(req.query.q ?? '')));
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to search Jellyfin playback' });
-  }
-});
-
-addon.get("/api/dashboard/jellyfin/:userUUID/export", requireDashboardAdmin, async (req, res) => {
-  try {
-    const payload = await require('./lib/jellyfin/dashboard').dashboardExport(String(req.params.userUUID));
-    res.setHeader('Content-Disposition', `attachment; filename="jellyfin-playback-${String(req.params.userUUID).slice(0, 8)}.json"`);
-    res.json(payload);
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to export Jellyfin playback' });
-  }
-});
-
-addon.get("/api/dashboard/jellyfin/:userUUID/plays", requireDashboardAdmin, async (req, res) => {
-  try {
-    const profile = typeof req.query.profile === 'string' ? req.query.profile : null;
-    const kind = req.query.kind === 'played' ? 'played' : 'progress';
-    const offset = parseInt(String(req.query.offset ?? ''), 10);
-    const limit = parseInt(String(req.query.limit ?? ''), 10);
-    const payload = await require('./lib/jellyfin/dashboard').dashboardPlays(String(req.params.userUUID), profile, kind, Number.isFinite(offset) ? offset : 0, Number.isFinite(limit) ? limit : 30);
-    if (!payload) {
-      res.status(404).json({ error: 'No such configuration' });
-      return;
-    }
-    res.json(payload);
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to read Jellyfin plays' });
-  }
-});
-
-addon.get("/api/dashboard/jellyfin/:userUUID/shows", requireDashboardAdmin, async (req, res) => {
-  try {
-    const profile = typeof req.query.profile === 'string' ? req.query.profile : null;
-    const payload = await require('./lib/jellyfin/dashboard').dashboardShows(String(req.params.userUUID), profile, req.query.fresh === '1');
-    if (!payload) {
-      res.status(404).json({ error: 'No such configuration' });
-      return;
-    }
-    res.json(payload);
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to read Jellyfin shows' });
-  }
-});
-
-addon.get("/api/dashboard/jellyfin/:userUUID/calendar", requireDashboardAdmin, async (req, res) => {
-  try {
-    const profile = typeof req.query.profile === 'string' ? req.query.profile : null;
-    const from = Number(req.query.from);
-    const to = Number(req.query.to);
-    if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) {
-      res.status(400).json({ error: 'Name the window as from and to times' });
-      return;
-    }
-    const rows = await require('./lib/jellyfin/dashboard').dashboardCalendar(String(req.params.userUUID), profile, from, to);
-    if (!rows) {
-      res.status(404).json({ error: 'No such configuration' });
-      return;
-    }
-    res.json({ rows });
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to read the Jellyfin calendar' });
-  }
-});
-
-addon.get("/api/dashboard/jellyfin/:userUUID/library", requireDashboardAdmin, async (req, res) => {
-  try {
-    const profile = typeof req.query.profile === 'string' ? req.query.profile : null;
-    const tab = ['watchlist', 'ratings', 'dropped'].includes(String(req.query.tab)) ? String(req.query.tab) : 'watchlist';
-    const kind = ['movie', 'series'].includes(String(req.query.kind)) ? String(req.query.kind) : 'all';
-    const limit = parseInt(String(req.query.limit ?? ''), 10);
-    const offset = parseInt(String(req.query.offset ?? ''), 10);
-    const payload = await require('./lib/jellyfin/dashboard').dashboardLibrary(String(req.params.userUUID), profile, tab, kind, Number.isFinite(offset) ? offset : 0, Number.isFinite(limit) ? limit : 48);
-    if (!payload) {
-      res.status(404).json({ error: 'No such configuration' });
-      return;
-    }
-    res.json(payload);
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to read the Jellyfin library' });
-  }
-});
-
-addon.post("/api/dashboard/jellyfin/:userUUID/library/undrop", requireDashboardAdmin, async (req, res) => {
-  try {
-    const metaId = typeof req.body?.metaId === 'string' ? req.body.metaId.trim() : '';
-    const profile = typeof req.body?.profile === 'string' ? req.body.profile : null;
-    if (!metaId) {
-      res.status(400).json({ error: 'Name the show to pick back up' });
-      return;
-    }
-    const undropped = await require('./lib/jellyfin/dashboard').undropShow(String(req.params.userUUID), profile, metaId);
-    if (undropped === null) {
-      res.status(404).json({ error: 'No such configuration' });
-      return;
-    }
-    res.json({ undropped });
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to pick the show back up' });
-  }
-});
-
-addon.post("/api/dashboard/jellyfin/:userUUID/shows/refresh", requireDashboardAdmin, async (req, res) => {
-  try {
-    const metaId = typeof req.body?.metaId === 'string' ? req.body.metaId.trim() : '';
-    if (!metaId) {
-      res.status(400).json({ error: 'Name the show to refresh' });
-      return;
-    }
-    res.json({ refreshed: await require('./lib/jellyfin/dashboard').refreshShow(String(req.params.userUUID), metaId) });
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to refresh the show' });
-  }
-});
-
-addon.get("/api/dashboard/jellyfin/:userUUID", requireDashboardAdmin, async (req, res) => {
-  try {
-    const profile = typeof req.query.profile === 'string' ? req.query.profile : null;
-    const rows = parseInt(String(req.query.rows ?? ''), 10);
-    const offset = parseInt(String(req.query.tz ?? ''), 10);
-    const payload = await require('./lib/jellyfin/dashboard').dashboardConfiguration(String(req.params.userUUID), profile, Number.isFinite(rows) ? rows : undefined, Number.isFinite(offset) && Math.abs(offset) <= 14 * 60 ? offset : 0);
-    if (!payload) {
-      res.status(404).json({ error: 'No such configuration' });
-      return;
-    }
-    res.json(payload);
-  } catch (error) {
-    consola.error('[Dashboard API] Error:', error);
-    res.status(500).json({ error: 'Failed to fetch Jellyfin playback data' });
-  }
-});
+// The Jellyfin dashboard API lives with the Jellyfin modules.
+require('./lib/jellyfin/dashboardRoutes').registerJellyfinDashboardRoutes(addon, { jellyfinRoute, requireDashboardAdmin });
 
 // Jellyfin admin (fork): masters, subs, aliases and the stream addon list.
 require('./lib/jellyfinAdmin/routes').registerJellyfinAdminRoutes(addon, requireDashboardAdmin);

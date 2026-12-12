@@ -2,6 +2,321 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [4.2.3](https://github.com/cedya77/aiometadata/compare/v4.2.2...v4.2.3) (2026-11-29)
+
+
+### Bug Fixes
+
+* **livetv:** give channels GenreItems that match /Genres, read genre links and drop repeated groups ([9d083ee](https://github.com/cedya77/aiometadata/commit/9d083ee2991d0effe8fba927b3c12f64dc2d29ee))
+* **livetv:** read channel lists to their end so other Jellyfin clients see every group ([9d083ee](https://github.com/cedya77/aiometadata/commit/9d083ee2991d0effe8fba927b3c12f64dc2d29ee))
+
+## [4.2.2](https://github.com/cedya77/aiometadata/compare/v4.2.1...v4.2.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **jellyfin:** ignore filler and recap marks when matching tracker episode titles ([ac8a732](https://github.com/cedya77/aiometadata/commit/ac8a732675ea92d2d3e6d8932b9893942f6ef122))
+* **jellyfin:** ignore filler and recap marks when matching tracker episode titles ([50ca87e](https://github.com/cedya77/aiometadata/commit/50ca87e166ad3072d4fbe582473e97db2b6d424f))
+* **jellyfin:** re-read lists past a stale held length ([4d31530](https://github.com/cedya77/aiometadata/commit/4d315307bd5b50aeb81f7a10a91e4f98a10c94eb))
+* **jellyfin:** re-read lists past a stale held length ([ec0c6ae](https://github.com/cedya77/aiometadata/commit/ec0c6ae7a48418bb28eee14102559dad9bb942a3))
+* **livetv:** send each channel's groups as Genres so other Jellyfin clients can group channels ([cffe494](https://github.com/cedya77/aiometadata/commit/cffe4943dc70013f4ede477cb9963132a4cfb1c9))
+* **livetv:** send each channel's groups as Genres so other Jellyfin clients can group channels ([583de66](https://github.com/cedya77/aiometadata/commit/583de66a88a54c4eea91b9e1db5e7e8d52fc80ba))
+
+## [4.2.1](https://github.com/cedya77/aiometadata/compare/v4.2.0...v4.2.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **watch-state:** send the watched library from this server's own records when no tracker is read ([b4282e5](https://github.com/cedya77/aiometadata/commit/b4282e5fb365ee3a2fd6e6dfc91c488565414028))
+
+## [4.2.0](https://github.com/cedya77/aiometadata/compare/v4.1.0...v4.2.0) (2026-11-28)
+
+
+### Features
+
+* **collections:** send a collection's layout, All tab, hero video, merge and shuffle to AIOStreams ([d0ce043](https://github.com/cedya77/aiometadata/commit/d0ce04397b9e76a16311f7412060aede1e4b30ad))
+* **configure:** pick a person's Live TV groups ([b74a535](https://github.com/cedya77/aiometadata/commit/b74a535aeefd8073bd94fc1043bf48715256f961))
+* **jellyfin:** add the Live TV guide and catch-up ([8456ce4](https://github.com/cedya77/aiometadata/commit/8456ce4230d7d213fccf4907f044c49134990784))
+* **jellyfin:** hold Live TV to the groups picked for a person, with a rating or without ([41e0e4f](https://github.com/cedya77/aiometadata/commit/41e0e4f2191f121b2f4562563611673581d132b8))
+* **jellyfin:** leave Live TV off unless it is turned on ([3491115](https://github.com/cedya77/aiometadata/commit/3491115ecb9db5cdf635b96f3d15a19eea781be0))
+* **jellyfin:** list Live TV channels by group ([aaf9e1a](https://github.com/cedya77/aiometadata/commit/aaf9e1a6900852a07fabb49584e30262fa79136d))
+* **jellyfin:** make Live TV's memory, lifetimes and list limits settings ([3a982ca](https://github.com/cedya77/aiometadata/commit/3a982ca9019fde8df5ebdc36c0bcde0e005c5db5))
+* **jellyfin:** show the playback addon's live channels as Live TV ([890b6e6](https://github.com/cedya77/aiometadata/commit/890b6e67c931b300d7a5dcefa54da609ae997d01))
+* **jellyfin:** start playback without waiting for subtitle addons when asked, and lead the menu with the profile's subtitle languages ([e603c9f](https://github.com/cedya77/aiometadata/commit/e603c9f3d88732b9250e9e49a5e691073d4104ab))
+* **mdblist:** add MDBList official lists to Quick Add and the MDBList integration ([4152f5f](https://github.com/cedya77/aiometadata/commit/4152f5f70010c7374eb3301a9c5303a607a67473))
+* **people:** let a person see everything except some tags, with catalogs and collections following one rule ([9151849](https://github.com/cedya77/aiometadata/commit/915184914cbc930aef1d3319cf35d4cae8fe4d4f))
+* **recommendations:** set how long the model gets for taste profiles, new releases and picks ([b3150f4](https://github.com/cedya77/aiometadata/commit/b3150f44d6b577b94a113505e3b78e95bf38af34))
+* **search:** stop searches a client has typed past ([32afb7a](https://github.com/cedya77/aiometadata/commit/32afb7abddc0e92429806d2e2026adb32659f168))
+* **search:** stop searches a client has typed past ([945cbe1](https://github.com/cedya77/aiometadata/commit/945cbe11410b6fb3020021605b691f87e83d1f47))
+* **simkl:** move watch dates on Simkl in place, movies included ([70d1495](https://github.com/cedya77/aiometadata/commit/70d1495d0cf84e9e133f0d26311934d5c867c77d))
+* **trailers:** pass a trailer addon's thumbnail and description through to trailerStreams ([40d8eb6](https://github.com/cedya77/aiometadata/commit/40d8eb6bfbc5551413727b38abedaa53e250be5e))
+
+
+### Bug Fixes
+
+* **anime:** open anime titles in More Like This, Similar and credits by their IMDb id when anime catalogs do ([f0153c0](https://github.com/cedya77/aiometadata/commit/f0153c0122893a2c23f0da2c535919642006ed06))
+* **cache:** pick a profile's missing art from its provider under its own language settings ([1528de1](https://github.com/cedya77/aiometadata/commit/1528de1a82d7dc8e9c42af605993a84931480667))
+* **cache:** pick a profile's missing art from its provider under its own language settings ([5fb9de8](https://github.com/cedya77/aiometadata/commit/5fb9de88e7f94fe85de8ff9c128f6c0f992a292c))
+* **configure:** carry a renamed or deleted tag over to the people using it ([8235b62](https://github.com/cedya77/aiometadata/commit/8235b62adfed090b36229845fac453ca90e41288))
+* **configure:** let picked Live TV groups be cleared when the addon has none ([9f2888b](https://github.com/cedya77/aiometadata/commit/9f2888b89a0e4a307c93a88942b5980743af6836))
+* **configure:** offer Live TV groups for every addon URL the server takes ([dbe1dc8](https://github.com/cedya77/aiometadata/commit/dbe1dc8bff517cce8c62e11c4641f960517ee30e))
+* **configure:** offer only the Live TV groups the server keeps of a manifest ([0530dee](https://github.com/cedya77/aiometadata/commit/0530dee835cdc0305a4befb1bb4738e17e5a120b))
+* **configure:** show the Live TV group picker only when asked for ([b653c15](https://github.com/cedya77/aiometadata/commit/b653c151a496fe936f20331e83059e59c34b7943))
+* **jellyfin:** answer a live channel's user data ([087dadd](https://github.com/cedya77/aiometadata/commit/087dadd9504ab4dc6a1313dd746dcfe094a822f8))
+* **jellyfin:** bound Live TV guide reads and harden its manifest, search, favourites and playback ([1324735](https://github.com/cedya77/aiometadata/commit/13247353623b7bdc960d837ec2f2359efc9029be))
+* **jellyfin:** find Live TV channels past the list by their ids, with their guide, and answer searches without reading the list ([6dc6716](https://github.com/cedya77/aiometadata/commit/6dc6716e7ab0f3ec1fc26f1fdaf264f2b0f1d76d))
+* **jellyfin:** give Live TV's artwork cache its own size setting, drop packProgramId ([8c95a3f](https://github.com/cedya77/aiometadata/commit/8c95a3f5b8cd17a42b4f34e449f5b8c219f90832))
+* **jellyfin:** hold the wait for what is on to 4 seconds while a channel is looked for ([5dd9aa6](https://github.com/cedya77/aiometadata/commit/5dd9aa68e7361660e85540f15cc9318e59a2999c))
+* **jellyfin:** keep a Live TV channel's details no longer than its programmes ([a695c29](https://github.com/cedya77/aiometadata/commit/a695c29c53601ca5ff1394ff0c9a79e40a21b35f))
+* **jellyfin:** keep live streams to their own user and harden the Live TV guide, lists and search ([00f7ca7](https://github.com/cedya77/aiometadata/commit/00f7ca77a133baf891e30aa4b5b02544bd3bb220))
+* **jellyfin:** read a shared Live TV group in full ([4314b8e](https://github.com/cedya77/aiometadata/commit/4314b8e5905ac244c439c02ae84205b0e885edac))
+* **jellyfin:** read AIOStreams' Live TV errors and guides that are still loading, and list longer playlists ([2d4254c](https://github.com/cedya77/aiometadata/commit/2d4254cec13e2edb924472b1ccbb0ea27a13e507))
+* **jellyfin:** remember Live TV id lookups per catalog ([75af626](https://github.com/cedya77/aiometadata/commit/75af6267466d27db9f680f893bb4bf8a5a30a57a))
+* **jellyfin:** require a sign-in on every path that is not artwork ([5d6b9d2](https://github.com/cedya77/aiometadata/commit/5d6b9d21cbae57c32748904b09a6aecb871d21f0))
+* **jellyfin:** wait a moment for the addon's manifest so a first sign-in shows Live TV ([6cbab04](https://github.com/cedya77/aiometadata/commit/6cbab044a53084946e7b7f7758c2a798a617792a))
+* **mdblist:** hide sorting for official lists, which MDBList ignores ([dcba94e](https://github.com/cedya77/aiometadata/commit/dcba94e36e4a241fe18650a3e4dbd028fa0e5291))
+* **mdblist:** send the genres append and rogerebert sort the API documents, add sort_title ([719f5b5](https://github.com/cedya77/aiometadata/commit/719f5b52da4e9d9b58d3c8cd2ef19c7403df4421))
+* **recommendations:** keep a row's last picks when a rebuild fails, and rebuild a lapsed row in the background ([26ae169](https://github.com/cedya77/aiometadata/commit/26ae1694003289a4e256b75d5e642f2baa8b0499))
+* **similar:** keep Simkl's More Like This on the right cards and answer from TMDB when Simkl is slow ([839f7d0](https://github.com/cedya77/aiometadata/commit/839f7d0cc1d310ccf7e57575b3a55b80e9c9db3e))
+* **tvdb:** give TVDB search results the title's background art ([4aa4687](https://github.com/cedya77/aiometadata/commit/4aa468710f6aed4a41b61ec884bc351765c5b7f4))
+
+
+### Performance Improvements
+
+* **jellyfin:** answer a group's favourites at once when there are none ([d4d0e90](https://github.com/cedya77/aiometadata/commit/d4d0e9045baa65de39d87cce81593b9f18b0e626))
+* **jellyfin:** ask again for Live TV reads refused under a limit without a 30 s wait ([2ead4d9](https://github.com/cedya77/aiometadata/commit/2ead4d96e7fcf46b148f959181e8cf76d1f615de))
+* **jellyfin:** bound what Live TV holds of an addon by size ([8b22ef3](https://github.com/cedya77/aiometadata/commit/8b22ef352e102a17c2aedbca37c2e162abe4e335))
+* **jellyfin:** build a channel's parts of its programmes once ([a096928](https://github.com/cedya77/aiometadata/commit/a096928e6bc4f09991f91c2240c4875dbe32d4c9))
+* **jellyfin:** build a manifest's Live TV catalogs once ([d5c4b1e](https://github.com/cedya77/aiometadata/commit/d5c4b1ed869dbd69ab8c546a8bde2deeef6e013d))
+* **jellyfin:** build only the page asked for in a Live TV search ([e65bcd8](https://github.com/cedya77/aiometadata/commit/e65bcd8d0770a93812d0eb67a451226def38b635))
+* **jellyfin:** compute the channel key once in the group check ([c979cd3](https://github.com/cedya77/aiometadata/commit/c979cd3a3d58eee1909f1cf82711497816701045))
+* **jellyfin:** end AIOStreams' channel lists at a short page ([4cf241c](https://github.com/cedya77/aiometadata/commit/4cf241c028f902c38227d62b85d6eb58f20dba1d))
+* **jellyfin:** give channel logos a cache of their own ([556cec7](https://github.com/cedya77/aiometadata/commit/556cec7bfe85e6e7670b4162b52905f7f0dc4fa4))
+* **jellyfin:** keep ids in use in the saved-id memory ([dcf3a7f](https://github.com/cedya77/aiometadata/commit/dcf3a7ffc49e3fd111266216aa2b0525468dd58f))
+* **jellyfin:** let the sweep see expired Live TV guide entries ([b1b76ea](https://github.com/cedya77/aiometadata/commit/b1b76ea4a3049f08761a92174c0745b1cb3b7039))
+* **jellyfin:** limit the Live TV channel details one request reads ([5e0092a](https://github.com/cedya77/aiometadata/commit/5e0092a9398c724f93ad2969bcaf314bb7d98660))
+* **jellyfin:** load the views and the Live TV manifest together ([725c06e](https://github.com/cedya77/aiometadata/commit/725c06e850f66483772db25493b0cadf1538f292))
+* **jellyfin:** open Live TV channels without ids by their details ([253696e](https://github.com/cedya77/aiometadata/commit/253696e495db8cb99b2883aec6a4fea943f8f6e5))
+* **jellyfin:** read few Live TV channels by their ids and look none up twice ([62f8b2b](https://github.com/cedya77/aiometadata/commit/62f8b2b5427d2445b7404f3c18db339c239b7b04))
+* **jellyfin:** read Live TV lists, guides and searches with fewer and better timed reads ([6f38a92](https://github.com/cedya77/aiometadata/commit/6f38a9225d889704e732e53aa94a2bf978271325))
+* **jellyfin:** read only the Live TV picks that are used ([b89976b](https://github.com/cedya77/aiometadata/commit/b89976b6ec0f1de79c5f6b6f483e4f1d334241d5))
+* **jellyfin:** read only today's guide for what is on now ([ad8b285](https://github.com/cedya77/aiometadata/commit/ad8b285956b8dd889abb5b0438a8f602599b41e8))
+* **jellyfin:** read picked groups side by side in search ([ebb2d61](https://github.com/cedya77/aiometadata/commit/ebb2d61e1528e7f44a6dcc62c72e9c8af50a0d57))
+* **jellyfin:** remember where programme channels were listed ([4a57c35](https://github.com/cedya77/aiometadata/commit/4a57c352e0b7ad8b6563ff4c42d93277e855f91c))
+* **jellyfin:** skip the guide for programmes that can only play live ([0d57993](https://github.com/cedya77/aiometadata/commit/0d57993452cf5d24e886c8dd1e225089d91c52db))
+* **jellyfin:** stop dated Live TV searches while guides are slow ([8a95eb9](https://github.com/cedya77/aiometadata/commit/8a95eb9407e1cd967e1fe55900eb2a364ed9d5f2))
+* **jellyfin:** trim programme lists ([16d39ac](https://github.com/cedya77/aiometadata/commit/16d39ac0a6f9269c0d510ab1f3c1b67a8bbd9322))
+* **jellyfin:** use the loaded configuration in Live TV info ([b17673b](https://github.com/cedya77/aiometadata/commit/b17673becbd9aa59b96f0794793986f4df40d927))
+
+## [4.1.0](https://github.com/cedya77/aiometadata/compare/v4.0.0...v4.1.0) (2026-11-18)
+
+
+### Features
+
+* **ai:** let an instance send OpenRouter requests to another OpenAI-compatible API ([d640997](https://github.com/cedya77/aiometadata/commit/d640997e346596f648ff1b1bf9f32a7ac132d32f))
+* **ai:** search the web through fastCRW for AI search and recommendations ([cce45cf](https://github.com/cedya77/aiometadata/commit/cce45cfeff8b1239c71a4305f87f185d1cb9af96))
+* **configure:** let each end of a Discover date range be a number of days from today ([5564ab4](https://github.com/cedya77/aiometadata/commit/5564ab4b621b88c863f69bac9e13ec63005fe153))
+* **jellyfin:** copy a tracker's whole watch history into the history here ([cd6993c](https://github.com/cedya77/aiometadata/commit/cd6993c8f463d7a118d5c5c23394aeebd8fbedff))
+* **jellyfin:** delete one viewing of a title watched more than once ([af5e194](https://github.com/cedya77/aiometadata/commit/af5e194d13c08fa122303d6f42e4272443d87235))
+
+
+### Bug Fixes
+
+* **addons:** fetch addon, catalog and manifest links only from public hosts or ones the admin allows, with a size cap and one deadline ([961a17a](https://github.com/cedya77/aiometadata/commit/961a17ad27c93d3ca1e920802c90fd22873eb068))
+* **api:** give each caller its own allowance for key tests and AI model lists ([04221e2](https://github.com/cedya77/aiometadata/commit/04221e288a111bf479edb9276eebdc2448e71fd4))
+* **art:** redirect to an art fallback only on a known art host, this instance, or a fallback the server signed ([1a94f98](https://github.com/cedya77/aiometadata/commit/1a94f9827495514318bb8c2e8f9a6de1aedd50b5))
+* **auth:** always sweep for sessions when revoking, and mark the index complete only after a clean backfill ([3dd6a0d](https://github.com/cedya77/aiometadata/commit/3dd6a0d3b6acfb3057e3b4835c027bb527e123d5))
+* **configure:** stop phones zooming in when a field is tapped ([d06e272](https://github.com/cedya77/aiometadata/commit/d06e272e7241ea2c8415c2d62a2cbf65c3e9c48d))
+* **database:** fill token_refs through runTogether so a Postgres deadlock is retried ([d3b7101](https://github.com/cedya77/aiometadata/commit/d3b7101f8c74d954563bbc32a729eb8b671d4cc6))
+* **database:** find token references through an indexed table instead of scanning every configuration ([8cdce5d](https://github.com/cedya77/aiometadata/commit/8cdce5ded49dec4f6a9d40f479e94e2f277e9d2e))
+* **deps:** bump undici, axios and transitive deps to patch security advisories ([1721440](https://github.com/cedya77/aiometadata/commit/172144075a70fec9909dc9ce5cad34ddc87ce00b))
+* **deps:** bump undici, axios and transitive deps to patch security advisories ([d5aeeec](https://github.com/cedya77/aiometadata/commit/d5aeeeccbf574c8433eb0b441dd7dfd675686e2f))
+* **discover:** start each new builder catalog without the last one's release types and episode window ([f6b7edd](https://github.com/cedya77/aiometadata/commit/f6b7edd8f66d8010b88c7b619dfec6b8956a6639))
+* **discover:** with a release type picked, filter by that release's date alone ([53124d7](https://github.com/cedya77/aiometadata/commit/53124d7ec80c3eefaa75f7dbb28cfc8ca021f8b6))
+* **docker:** label release and beta images AGPL-3.0-or-later AND FSL-1.1-ALv2 ([491f128](https://github.com/cedya77/aiometadata/commit/491f128e7fb1dad52b458536a430fddfe760606f))
+* **images:** hold background conversion sizes, blur, brightness, contrast and position to what a background needs ([fafa5af](https://github.com/cedya77/aiometadata/commit/fafa5af13577c51e49735b0af95120968ed30fdd))
+* **jellyfin:** align SyncPlay pause, buffering and queue handling with Jellyfin ([c3ee1f5](https://github.com/cedya77/aiometadata/commit/c3ee1f54ab0908ffdaf09b4a01df5c0fc61653c0))
+* **jellyfin:** align SyncPlay pause, buffering and queue handling with Jellyfin ([c7665bd](https://github.com/cedya77/aiometadata/commit/c7665bd51b06f1527ef77752621f2395947972f6))
+* **jellyfin:** count a movie's IMDb and TMDB ids as one title in watch history ([9c3f8af](https://github.com/cedya77/aiometadata/commit/9c3f8af1e44a9060ab35840c2d2ccd546aaba04c))
+* **jellyfin:** key the alias memo by which TMDB key resolved it ([a324e3e](https://github.com/cedya77/aiometadata/commit/a324e3e64bf06af11012d8d7190ddfdc2f2ba7dd))
+* **jellyfin:** list each title once in watch history when its ids fall on different pages ([289fd20](https://github.com/cedya77/aiometadata/commit/289fd205a5e6a730fd7bf5410774ac2861b11ee8))
+* **jellyfin:** pass the drift source's config to episode-to-film matches and drift alias lookups ([5db1f52](https://github.com/cedya77/aiometadata/commit/5db1f52ebd397c69c0356de9f6e0043b4e941511))
+* **jellyfin:** read a tracker whose comparison is behind when it is looked at, and resend writes it gave up on once it answers again ([61eb4c2](https://github.com/cedya77/aiometadata/commit/61eb4c2403486be12304243faa303bd6966ffc95))
+* **jellyfin:** resolve anime episode aliases with the user's TMDB key ([cf2aa4e](https://github.com/cedya77/aiometadata/commit/cf2aa4e7ae22c67f20f6d808feb13bba026ef599))
+* **jellyfin:** resolve anime episode aliases with the user's TMDB key ([dc32612](https://github.com/cedya77/aiometadata/commit/dc32612383b49bfaf4255f78c298526790f255bd))
+* **jellyfin:** send cast in lists to clients that show a title without opening it ([f7b35e2](https://github.com/cedya77/aiometadata/commit/f7b35e24e7a557881e110e08dfd470a9b7ff2baf))
+* **letterboxd:** accept only letterboxd.com and its subdomains as Letterboxd links ([e565199](https://github.com/cedya77/aiometadata/commit/e565199f1dbe05186529915258c38db97826d9f8))
+* **outbox:** fill slots another instance's claims left free in the same pass ([8f2bd33](https://github.com/cedya77/aiometadata/commit/8f2bd33bcc57de6de7d1976c98ef81d6ad4bb491))
+* **outbox:** read waiting watches from the primary so one just queued is not missed ([7c41bff](https://github.com/cedya77/aiometadata/commit/7c41bff9acc79b557a9aa93f4c47aef7dfe2e222))
+* **outbox:** split the sending slots evenly between the trackers with work, and let a lone tracker use them all ([b76ffc4](https://github.com/cedya77/aiometadata/commit/b76ffc4edc63b1997d8b4a0731c1eba6c73a1870))
+* **poster-cache:** refuse only the reserved parts of 192.0.0.0/16, and refuse more non-global IPv4 and IPv6 ranges ([627dea8](https://github.com/cedya77/aiometadata/commit/627dea8c6c8d8c947f80f32451a696adb3ac8978))
+* **publicmetadb:** page lists by the catalog list page size ([bcd7b76](https://github.com/cedya77/aiometadata/commit/bcd7b76c6339bd349e34c711a7150c92d9a15330))
+* **publicmetadb:** page lists by the catalog list page size ([62b08d3](https://github.com/cedya77/aiometadata/commit/62b08d37bd0c86a5044a28f6889950ef9db8aae7))
+* **trackers:** count a deleted viewing as done when the tracker has no play near its date ([27f33eb](https://github.com/cedya77/aiometadata/commit/27f33ebdba5a033e939a1acfbd0abfef880c5e8c))
+
+
+### Performance Improvements
+
+* **auth:** stop sweeping every Redis key for sessions once the account index holds them all ([88a830f](https://github.com/cedya77/aiometadata/commit/88a830f0c0f13138b723fde1fe0d610dbe3bb911))
+* **dashboard:** count configurations in SQL instead of loading every id ([b6cb893](https://github.com/cedya77/aiometadata/commit/b6cb893ab1f8f50db7db20163b0475320eeaaea6))
+* **dashboard:** read the Jellyfin dashboard's configuration from the cache instead of the database on every poll ([162d6d8](https://github.com/cedya77/aiometadata/commit/162d6d83bbe93942deac7d65e34a15b0fa2a15f3))
+* **jellyfin:** hold watched snapshots for 1,000 users before evicting ([881c359](https://github.com/cedya77/aiometadata/commit/881c3598ed64679dfa17bf705d9d5f55fe2d32ba))
+* **jellyfin:** parse a request's sign-in header once and reuse a user's scoped configuration ([abfe87f](https://github.com/cedya77/aiometadata/commit/abfe87fa6f90f56e4bfef051c26392b5c3941c52))
+* **jellyfin:** read a title's play state once for all its spellings before writing them ([187a233](https://github.com/cedya77/aiometadata/commit/187a23367945abcc64d65d6ee44017da60f48429))
+* **jellyfin:** reuse a configuration's art scope when the same stored copy is reloaded ([ec9efa4](https://github.com/cedya77/aiometadata/commit/ec9efa4a6e6ab4e92c529627f06b2bc0361b124b))
+* **jellyfin:** store a playing session's position in Redis at most every ten seconds ([4548d8f](https://github.com/cedya77/aiometadata/commit/4548d8f4a2498dae019030ddc34168a3030f577d))
+* **movielens:** find the configurations to re-sync through token_refs instead of reading every one ([8fcda5c](https://github.com/cedya77/aiometadata/commit/8fcda5c78b7e3d9b162b43223f922e6f7492b266))
+* **outbox:** claim a pass's writes in one statement ([be43fe9](https://github.com/cedya77/aiometadata/commit/be43fe9f4e0357f6eadb5e24a6cb51cb15a7f678))
+* **outbox:** pick ready writes without a per-row scan of the lane ([214bcb4](https://github.com/cedya77/aiometadata/commit/214bcb4411383bf861cfd2fcb5460e6de9f0771f))
+* **outbox:** queue an event's writes in one transaction ([662fbc2](https://github.com/cedya77/aiometadata/commit/662fbc2ff588be519b0bacac660cf417e209e005))
+* **outbox:** read only the waiting watches when layering them over a tracker's history ([1ffe67a](https://github.com/cedya77/aiometadata/commit/1ffe67a3f9255f9aa88e360f4f3fbee00dc79b85))
+* **outbox:** run one pass per burst of queued writes and find the next wake from indexes ([1fb160f](https://github.com/cedya77/aiometadata/commit/1fb160f3a3af72eae1f5a525fd0f49b79837c213))
+* **outbox:** share the sending slots between trackers so one cannot hold them all ([c3da85c](https://github.com/cedya77/aiometadata/commit/c3da85c7e37f041d1a3e9769b15dccf7a4efd712))
+* **tracking:** bound the per-user maps kept by the rate limiters, shelves and recovery ([60d857d](https://github.com/cedya77/aiometadata/commit/60d857dc2fff803899b6cd5fc36033c548340a60))
+* **tracking:** clear a resume point once when a title is marked unwatched ([f741df8](https://github.com/cedya77/aiometadata/commit/f741df872ba6bd09467ea3406ba007a05dd6313a))
+* **tracking:** find an account's failed writes and prune old activity through indexes ([3ad38b6](https://github.com/cedya77/aiometadata/commit/3ad38b6bb2bb059ad2a93b01f24c71689d624475))
+* **tracking:** read the watched threshold with the configuration already loaded ([fec3694](https://github.com/cedya77/aiometadata/commit/fec369412f0efa931ed00b8a62b3b346c469a0ea))
+* **tracking:** take a pushed playback event without copying the whole configuration ([ebd9cc6](https://github.com/cedya77/aiometadata/commit/ebd9cc6a9f993e238ccda94361ae0c4f87d1ef2c))
+* **trakt:** find the configurations to repoint after re-auth through token_refs ([7f6ac8f](https://github.com/cedya77/aiometadata/commit/7f6ac8f14d850ce14816f4c49e7d18b5c99d08b4))
+
+## [4.0.0](https://github.com/cedya77/aiometadata/compare/v3.9.0...v4.0.0) (2026-11-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* AIOMetadata is licensed under AGPL-3.0-or-later (core) and FSL-1.1-ALv2 (v4 feature modules) instead of GPL-3.0. Releases up to and including v3.9.0 stay under GPL-3.0.
+
+### Features
+
+* AIOMetadata v4 under AGPL-3.0-or-later and FSL-1.1-ALv2 ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **catalogs:** a merge can offer its sources in its filter in place of genres ([d6019b2](https://github.com/cedya77/aiometadata/commit/d6019b2cb39183d15a2c791f9cc77e0ee7986712))
+* **configure:** add several TMDB keywords at once, and keyword patterns with a preview ([0a1697e](https://github.com/cedya77/aiometadata/commit/0a1697ec3e4d41461cc157e1dd6057acbfaf5581)), closes [#849](https://github.com/cedya77/aiometadata/issues/849)
+* **configure:** an About dialog with the source link, licenses and TMDB notice ([55c73dc](https://github.com/cedya77/aiometadata/commit/55c73dc344397a2b7359e2f7b80cbbbf6a05e938))
+* **configure:** change a configuration's password from the Danger Zone ([eb001d2](https://github.com/cedya77/aiometadata/commit/eb001d2d82151e0c401e04622c05541edb633125)), closes [#888](https://github.com/cedya77/aiometadata/issues/888)
+* **configure:** data source attributions in the About dialog ([dabf7ff](https://github.com/cedya77/aiometadata/commit/dabf7ffc816e881af8eb64d9362cc72491fdfd93))
+* **configure:** Filter by source in Merge Settings and when creating a merge ([b074458](https://github.com/cedya77/aiometadata/commit/b074458880d5fd53c9eeaae7a428299c0bd9b223)), closes [#807](https://github.com/cedya77/aiometadata/issues/807)
+* **configure:** Watch Tracking, Jellyfin and People settings tabs ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **dashboard:** a year in review with chapters, a tap-through story and a share card ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **dashboard:** compare each tracker with your watch history, and copy history, ratings, watchlists and dropped shows between trackers ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **dashboard:** import watch history from a Nuvio account or library bundle ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **dashboard:** install the dashboard as a home screen app, laid out for phones ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **dashboard:** mark an episode and every one after it unwatched from the Jellyfin tab ([895965a](https://github.com/cedya77/aiometadata/commit/895965a9c44a12c6c6b348c5bba2b415a79c4b93))
+* **dashboard:** match titles a tracker can't find, episode by episode, specials and episodes that are films there included ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **dashboard:** open any title with its cast, filmographies, viewings, trailer and watched state ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **dashboard:** rebuild the Year in Review when a save changes its language, metadata or timezone ([a24a774](https://github.com/cedya77/aiometadata/commit/a24a774bcb1cb006d2cb3b14246e1ced32b1764e))
+* **dashboard:** show each tracker's reads and writes, and what each missing watch was sent as ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **dashboard:** subscribe to a profile's calendar from any calendar app ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **filters:** TMDB keyword exclusions accept patterns with * ([e367110](https://github.com/cedya77/aiometadata/commit/e3671101c157ebb4f701d6367b86d3f0365c9916))
+* **jellyfin:** choose TMDB or Simkl for a title's similar titles ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** filter and list by year, studio, tag, rating, series status and folder, and look titles up by IMDb, TMDB or TVDB id ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** give a configuration its own page with sign-in, profile picker and PIN, installable as a home screen app ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** give titles their original language and mark filler and recap episodes ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** keep every viewing in a watch history, rewatches included, and change when a title was watched here and on the trackers ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** keep playlists, through Jellyfin's playlists API, the dashboard and history exports ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** let a collection folder interleave or alternate its catalogs and shuffle each page ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** let apps share audio fingerprints for a season's intros and credits ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** let each profile choose how much of a title counts as watched ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** let Jellyfin apps watch together through SyncPlay ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** let the main user see and control every profile's devices ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** optionally import tracker history again soon after a configuration's imported history is forgotten ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **jellyfin:** play or open a title on another of the user's devices, from an app or the dashboard ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **simkl:** log a rewatch on PRO and VIP accounts ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+* **tracking:** scrobble playback reported by addon clients, with a switch for each source ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+
+
+### Bug Fixes
+
+* **admin:** resetting a configuration's password signs its Jellyfin apps out ([ca3521d](https://github.com/cedya77/aiometadata/commit/ca3521dc2ca61016e0548720d5a10e8d4ab43c0d))
+* **configure:** show the full explanation of each Continue Watching from choice again ([75ed456](https://github.com/cedya77/aiometadata/commit/75ed456d5f62514671bed5c5da9e3d38a7ed6e8f))
+* legacy MovieLens ids, viewer tags, and smaller refinements to the reimplemented features ([d76734b](https://github.com/cedya77/aiometadata/commit/d76734b94c201350702b4e12c390cc60213b8451))
+* **poster-cache:** resolve a configured proxy's hostname normally instead of with the image host's addresses ([14d2886](https://github.com/cedya77/aiometadata/commit/14d28862a490e1989c9c9a249b520a650204787f)), closes [#914](https://github.com/cedya77/aiometadata/issues/914)
+* **recommendations:** use a configuration's own OpenRouter key before the instance's Gemini key ([288fee3](https://github.com/cedya77/aiometadata/commit/288fee302d4a1e877aef50b0b7cccf61d1a1caf6))
+* **trailers:** warm the trailer addon in the background so a slow addon no longer holds up catalog warming ([fbd826c](https://github.com/cedya77/aiometadata/commit/fbd826c53aad6a4a76ed1f5b322b2e544cd5f057))
+
+
+### Performance Improvements
+
+* **jellyfin:** faster Next Up, collection folders, playlists, history imports and tracker syncs on large histories ([0a54b50](https://github.com/cedya77/aiometadata/commit/0a54b505694e49df54667b593b343102214d3fc6))
+
+## [3.9.0](https://github.com/cedya77/aiometadata/compare/v3.8.3...v3.9.0) (2026-11-13)
+
+
+### Features
+
+* **catalogs:** place collections anywhere in the catalog list and give catalogs row options ([1ec84c5](https://github.com/cedya77/aiometadata/commit/1ec84c5f0257fedddf396eb912e847c79a31c148))
+* **discover:** add rolling Last and Next N days date windows ([32efe58](https://github.com/cedya77/aiometadata/commit/32efe586a3c3d8ce5ab353cf9ef9a2ecacf2b50d)), closes [#882](https://github.com/cedya77/aiometadata/issues/882)
+* **jellyfin:** filter browse lists by official rating and list the ratings in view ([a73da93](https://github.com/cedya77/aiometadata/commit/a73da93ffeb6b887d17061b3d0b02f2d19b8ab0c))
+* **jellyfin:** keep playlists through Jellyfin's playlists API ([d56b78c](https://github.com/cedya77/aiometadata/commit/d56b78c4856620b7be8791f13d7ec1c0ddac721c))
+* **jellyfin:** let a collection folder combine its catalogs interleaved or alternating, and shuffle each page ([4e976a0](https://github.com/cedya77/aiometadata/commit/4e976a0e0233f7aaa06351e8b1a709898056d1ae))
+* **jellyfin:** let catalog reads name the household user ([#864](https://github.com/cedya77/aiometadata/issues/864)) ([bf53c1c](https://github.com/cedya77/aiometadata/commit/bf53c1c6910adde0d89dff674bc240ad0736c3c6))
+* **jellyfin:** list a collection folder's catalogs on its folder item ([bcc5f72](https://github.com/cedya77/aiometadata/commit/bcc5f72113c0bb65687bae0d8ea3b126f48b7d3a))
+* **jellyfin:** name addon subtitles after their release and language variant ([fc0029d](https://github.com/cedya77/aiometadata/commit/fc0029d83502dd1635bffd3934cda71b81da9269))
+* **jellyfin:** name addon subtitles after their release and language variant ([b553f14](https://github.com/cedya77/aiometadata/commit/b553f14bdcf2f1f27fa90c39c725ad38a710d46b))
+* **jellyfin:** send Infuse PNG logos where TMDB only has an SVG ([47bd2cd](https://github.com/cedya77/aiometadata/commit/47bd2cd3db49a986896bcd4e402b976d9c292057))
+* **jellyfin:** sort and filter by tag across the whole library ([db7354f](https://github.com/cedya77/aiometadata/commit/db7354fd066b55806854ed3796c6d5a09cd028ff))
+* **jellyfin:** take a watched title off the server's own watchlist ([57f40f9](https://github.com/cedya77/aiometadata/commit/57f40f9b77b8e9c628c32b8695e22e823b069f75))
+* **simkl:** combined Plan to Watch catalog with release date sort ([c8bb07f](https://github.com/cedya77/aiometadata/commit/c8bb07fe79d3edd03cdf52ad354d1c91959b153a))
+* **upnext:** sort Trakt and Simkl Up Next by latest aired episode ([1a7e1e9](https://github.com/cedya77/aiometadata/commit/1a7e1e990de005e51f1d7d28411e6c18c371c0fe))
+* **warmer:** warm genres pinned in collections ([415c699](https://github.com/cedya77/aiometadata/commit/415c6995579e75ceaf5a45be9be1f5505f061717))
+
+
+### Bug Fixes
+
+* **ai:** accept OpenRouter presets as the model instead of falling back to another ([3b2b7f8](https://github.com/cedya77/aiometadata/commit/3b2b7f86c12bbeaded7688681c90a4ed0588ff2d))
+* **anime:** give the second part of a split season its own Kitsu and MAL episodes ([29b4ddc](https://github.com/cedya77/aiometadata/commit/29b4ddc8f698851ebe98b818fde9ab49bf0a0fde))
+* **anime:** keep the last episode of each part of a split season ([21239c1](https://github.com/cedya77/aiometadata/commit/21239c1000bba75b6b435448194db2dfa76b7294))
+* **anime:** place TMDB episodes on the parts the mapping data puts there when counting skips an OVA or ONA ([0c4522b](https://github.com/cedya77/aiometadata/commit/0c4522bec71255c49bf1175ab23be13d5bf965c3))
+* **anime:** share watched marks between a TMDB season split across anime entries and those entries ([f5a56c6](https://github.com/cedya77/aiometadata/commit/f5a56c67fa111717d4c3efe49d84c1cba35f5098))
+* **catalog:** keep movies and shows that are not out yet out of More Like This when catalogs hide them ([90a3176](https://github.com/cedya77/aiometadata/commit/90a31760348ffe0bdc6c5d9c38b3a7e97e686c8b)), closes [#886](https://github.com/cedya77/aiometadata/issues/886)
+* **catalogs:** apply each source's art settings inside a merged catalog ([9271523](https://github.com/cedya77/aiometadata/commit/92715234224a83254f99aabb07b77411c833c672))
+* **id-resolver:** ask Cinemeta v3 when the live host has no TMDB or TVDB link ([a5e3767](https://github.com/cedya77/aiometadata/commit/a5e3767a532229d7f176f4234aae834b8399b3f1))
+* **jellyfin:** answer a title's watchlist flag without waiting on a slow tracker ([a81437c](https://github.com/cedya77/aiometadata/commit/a81437c578635d9da8656148883a1f22966174a8))
+* **jellyfin:** clear a configuration's viewing data when it is deleted ([56efda3](https://github.com/cedya77/aiometadata/commit/56efda3ed0128b5d3f8af74ed5ec941e89fb992a))
+* **jellyfin:** continue Next Up after the furthest episode of a batch marked, imported or synced at once ([de55561](https://github.com/cedya77/aiometadata/commit/de55561fe578b32f628209c7b92a0c6c741a5f92))
+* **jellyfin:** drop only what the table feeds, once, before clients are told ([ced450d](https://github.com/cedya77/aiometadata/commit/ced450d4c5a8ed04109052fcbfea376bd3cc38ad))
+* **jellyfin:** find a film held under its other id when syncing tracker watches ([3862303](https://github.com/cedya77/aiometadata/commit/38623036933b6c81f690cdeb6605bc00e6022ed8))
+* **jellyfin:** keep a randomized catalog's length stable across windows ([18d06d0](https://github.com/cedya77/aiometadata/commit/18d06d0274ba3473fb7f1f1b306e0ff4be1f3d1e))
+* **jellyfin:** keep the profile age cap on the US rating when showing the local one ([3ab0056](https://github.com/cedya77/aiometadata/commit/3ab005653c436c7ca8a18e34cd43c00695918396))
+* **jellyfin:** prefer local certification for Jellyfin metadata ([5ab9a3e](https://github.com/cedya77/aiometadata/commit/5ab9a3ea16d835f839729992f96aa7d81ba6d9ca))
+* **jellyfin:** refresh Next Up and series counts as soon as an episode is marked watched or unwatched ([1816644](https://github.com/cedya77/aiometadata/commit/1816644c74de053dcf1d08daf08c79e375a50a7a))
+* **jellyfin:** refresh Next Up and series counts as soon as an episode is marked watched/unwatched ([26bbc7c](https://github.com/cedya77/aiometadata/commit/26bbc7cd25d936dc1935dfa1c73e36a93fd8b796))
+* **jellyfin:** report no plays for an unwatched title and count a watch after an unmark from one ([15ae62f](https://github.com/cedya77/aiometadata/commit/15ae62fa421ee1fcfb6b9f201abec2aff3ca8bed))
+* **jellyfin:** serve original TMDB art when the client sends no width and the smaller-art setting is off ([c5df7b6](https://github.com/cedya77/aiometadata/commit/c5df7b6a458d960e6c84e0b3e4e9fd0551e21037))
+* **jellyfin:** write remembered art in slices so a large burst is not lost ([b511e81](https://github.com/cedya77/aiometadata/commit/b511e815ed4aa651ebb10f252316da20321a01b8))
+* **mal:** fetch discover pages at the catalog page size ([5399b24](https://github.com/cedya77/aiometadata/commit/5399b24a50dbbcce613ee9ae2eee4aa7903e97b9))
+* **mal:** list only the episodes a finished anime has ([764d349](https://github.com/cedya77/aiometadata/commit/764d34963ea1109c6ef7031f65f38db9ede12555))
+* **meta:** give an anime with no IMDb id its MAL or Kitsu episode ids under the IMDb id provider ([fb8c38c](https://github.com/cedya77/aiometadata/commit/fb8c38c70e0c3c988739b8f484a5ef412c0e68c5)), closes [#905](https://github.com/cedya77/aiometadata/issues/905)
+* **meta:** keep a title's own country's art under the original language fallback ([770e0cb](https://github.com/cedya77/aiometadata/commit/770e0cbdabd4a769243e35f719c9f6bb4d8cd656))
+* **meta:** keep an anime's own id on TVDB metadata until it has an IMDb id to use ([0a0b154](https://github.com/cedya77/aiometadata/commit/0a0b15463420e3ff615e764575d57b60b286a1a1))
+* **meta:** keep an anime's own id on TVDB metadata until it has an IMDb id to use ([bd6c424](https://github.com/cedya77/aiometadata/commit/bd6c424dea347527fed205f57486b232510cb3e6))
+* **poster-cache:** keep warming images when a full cache holds pictures nothing uses any more ([0b8229d](https://github.com/cedya77/aiometadata/commit/0b8229db1b3489b72ee5350357dc3a090186f8b4))
+* **publicmetadb:** page lists from cached blocks and serve watchlists newest first ([94b5d33](https://github.com/cedya77/aiometadata/commit/94b5d3379540e3c40d2bbe6ad3f0e7b4d8ca33aa)), closes [#861](https://github.com/cedya77/aiometadata/issues/861)
+* **publicmetadb:** read plays back in the episode numbering they were sent in ([99c916c](https://github.com/cedya77/aiometadata/commit/99c916c377b49e9192aad8bd6447ba616661e25f))
+* **recommendations:** move recommendation pages with the reason language ([884c430](https://github.com/cedya77/aiometadata/commit/884c4309225e7853ac67d8b114d19c7b5928a94e))
+* **recommendations:** page recommendation rows by the catalog list page size ([c358920](https://github.com/cedya77/aiometadata/commit/c3589209428886f5ac930fcaf79a6d6a0c2a4e32))
+* **recommendations:** write each pick's reason in the configuration's language ([5b23de2](https://github.com/cedya77/aiometadata/commit/5b23de209c77c4bbebcad8d7f56cf7496f3ec390))
+* **recommendations:** write each pick's reason in the configuration's language ([27ceb93](https://github.com/cedya77/aiometadata/commit/27ceb93330316ae26a843037219093a471d33180))
+* **simkl:** take an anime's TVDB id in Up Next from the mapping that placed its next episode ([75a0483](https://github.com/cedya77/aiometadata/commit/75a04834cfb9b95703c67037d819871ded1984e2))
+* **tmdb:** fill runtime-filtered TV discover pages ([d6be3cf](https://github.com/cedya77/aiometadata/commit/d6be3cf3c7dc82e93a29b2036d3ab8b6c17e55f1))
+* **tvdb:** use Cinemeta for a series that TVDB lists with no episodes ([b6c538a](https://github.com/cedya77/aiometadata/commit/b6c538af43779c16d648e5aae70712f9bfccb891)), closes [#860](https://github.com/cedya77/aiometadata/issues/860)
+* **warmer:** warm episode thumbnails from the catalog pages the warmer builds ([f02ac02](https://github.com/cedya77/aiometadata/commit/f02ac02c03a2a7881d6419d2ec01d13a6fc54862))
+* **warmer:** warm hidden, MAL discover and merged-source catalogs under the keys requests use ([b48bbc3](https://github.com/cedya77/aiometadata/commit/b48bbc37a4eb749a9bd6545499d79ff9c7e96ef8))
+* **watch-tracking:** send a TVDB episode filed under another TMDB show to that show ([1280993](https://github.com/cedya77/aiometadata/commit/1280993f891ba63ddb02282e846b746c60b5a66c))
+
+
+### Performance Improvements
+
+* **catalogs:** keep confirmed end-of-list pages for a day ([b77663a](https://github.com/cedya77/aiometadata/commit/b77663a76c9a1f4d77d9f2dcb498701835e69a6f))
+* **jellyfin:** build Next Up once for requests that mean the same list ([b6e01ed](https://github.com/cedya77/aiometadata/commit/b6e01ed67ca5f90d31424c73bb050abeb20d6315))
+* **jellyfin:** build only the located episode for history, resume and premieres ([c55a385](https://github.com/cedya77/aiometadata/commit/c55a38579f73e42dd92bb7bbb7ab050a7c5ff0c7))
+* **jellyfin:** build only the requested episode when opening one ([afb82ef](https://github.com/cedya77/aiometadata/commit/afb82efcd827b2e3c7ae20711550d5671690b00c))
+* **jellyfin:** pass over a collection source that cannot hold the filtered type ([644694e](https://github.com/cedya77/aiometadata/commit/644694ebc8e22e4ec0616d3374f8d41c007bb3d4)), closes [#883](https://github.com/cedya77/aiometadata/issues/883)
+* **jellyfin:** remember the ids an episode goes by ([f712b55](https://github.com/cedya77/aiometadata/commit/f712b5515cbd93379c152701cf1bced78bb0c9f4))
+* **jellyfin:** send People in listings only when Fields asks for it ([13976ed](https://github.com/cedya77/aiometadata/commit/13976ed54026d3fb0d682e17faed975b4872b134))
+* **jellyfin:** size art asked for by height alone to that height ([85eb6f5](https://github.com/cedya77/aiometadata/commit/85eb6f5a2debbe41a01f6e1ee2c23406f3ecac40))
+* **jellyfin:** store new id mappings in batched inserts ([#871](https://github.com/cedya77/aiometadata/issues/871)) ([de1109a](https://github.com/cedya77/aiometadata/commit/de1109ac7a759356613574191a0762eb99408751))
+* **trailers:** warm addon trailers with catalogs and keep empty answers a day ([300a7cb](https://github.com/cedya77/aiometadata/commit/300a7cb780eea480d95daacb4a28467e67d1e320))
+
 ## [3.8.3](https://github.com/cedya77/aiometadata/compare/v3.8.2...v3.8.3) (2026-10-28)
 
 

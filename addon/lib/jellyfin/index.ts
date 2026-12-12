@@ -1,25 +1,29 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import express from 'express';
-import { pipeline } from 'stream/promises';
 import { LRUCache } from 'lru-cache';
 import consola from 'consola';
 import { envInt } from '../../utils/envNumber';
 import { tmdbBackdropSize, tmdbLandscapeSize, tmdbLogoSize, tmdbPosterSize } from '../../utils/tmdbImageSize';
 import { mapWithConcurrency } from '../../utils/concurrency';
 import { hasAgeRatingCap } from '../../utils/ageRating';
-import { randomUUID, timingSafeEqual } from 'crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import {
   attachJellyfinContext,
   clientInfo,
+  extractToken,
   loadConfig,
   requireAuth,
   serverIdFor,
   runWithClient,
   clientHasOwnWatchlist,
+  clientListed,
 } from './context';
 import { mintToken, readToken, revokeToken } from './tokens';
 import { pinOpens, splitSecret } from './pins';
 import {
   EMPTY_USER_DATA,
+  collectionFolder,
   itemList,
   extensionInfo,
   publicSystemInfo,
@@ -27,40 +31,74 @@ import {
   systemInfo,
   userDto,
   SERVER_NAME,
+  namedItem,
+  rootFolder,
+  rootFolderId,
+  isRootParent,
+  yearItemId,
+  imageInfos,
+  parseYear,
+  lookupByName,
 } from './dto';
 import { buildViews, catalogView, collectionTypeFor, findCatalogByViewId, getCatalogs, getSearchableCatalogs, isBoxSetCatalog, isBrowsable, requiresGenre, rowFor } from './views';
-import { decodeJellyfinId } from './ids';
+import { decodeJellyfinId, decodeLiveId, encodeProgramId, type Descriptor } from './ids';
+import { liveDevices, onDeviceBack, onDeviceGone, provideSessions, pushToDevice, rememberTokenDevice, saveCapabilities, sendToDevice } from './socket';
+import redis from '../redisClient';
+import { createRedisStore } from './syncplay/store';
+import { noteDefaultSource, noteGroupPlaying, preferGroupRelease, recordedDefaultFirst } from './syncplay/releases';
+import { deviceBack, deviceGone, leaveOnLogout, memberFor, registerSyncPlay, registerSyncPlayPublic, startSweep, type SyncPlayDeps } from './syncplay/routes';
 import { artTag, imageTag, isWideTag } from './imageTags';
-import { buildEpisodes, buildSeasons, withSeasonAnimeIds, fetchCatalogPage, fetchMeta, fetchWindow, servedOrder, filterByIncludeTypes, includeTypesFilter, buildEpisode, findEpisodeVideo, knownCatalogLength, metaToBaseItem, pageChildren, pageEpisodes, recallArt, recallImages, rememberArt, rememberImages, sortNameFor, warmCatalogLengths, isLandscapeCatalog, showLandscape } from './items';
+import { ANIME_TAG, buildEpisodes, buildEpisodesOf, episodeIdOf, episodeVideos, buildSeasons, withSeasonAnimeIds, fetchCatalogPage, fetchMeta, fetchWindow, servedOrder, filterByIncludeTypes, typesNarrowNothing, hasWantedTag, isAnimeCatalogType, sortItems, wantedTags, includeTypesFilter, listFilterKey, officialRatingOf, buildEpisode, findEpisodeVideo, knownCatalogLength, metaToBaseItem, pageChildren, pageEpisodes, ratingFields, recallArt, recallImages, rememberArt, rememberImages, sortNameFor, warmCatalogLengths, isLandscapeCatalog, showLandscape, productionYear, originalLanguage, studioDescriptorsOf, wantedYears, extraFiltersOf, type Window } from './items';
 import { dashedGuid, encodeJellyfinId, normaliseJellyfinId, parseStremioId, stremioIdFor } from './ids';
-import { coalesce, fetchStreams, fileFor, languageCode, languageName, mediaSourceFor, normaliseStreamBase, forgetDuration, placeholderMediaSource, recallDuration, recallFailure, recallIssued, recallStreams, rememberDuration, rememberFailure, rememberStreams, runtimeTicksFrom, streamClient, streamsState, streamUserAgent, toNotice, toPlayable, type StreamClient } from './streams';
-import { fetchAddonSubtitles, formatOf, pickSubtitles, recallOffered, rememberOffered, subtitleBody, subtitleCodecFor, subtitleExtensionOf, subtitleFormatFor, subtitleLanguage, type SubtitleTrack } from './subtitles';
-import { memoNextUp, resumeSnapshot, resumeUserData } from './resume';
+import { canPlay, coalesce, defaultToOriginalAudio, fetchStreams, FULL_SUPPORT, isOriginalLanguage, playSupportOf, type PlaySupport, fileFor, languageCode, languageName, mediaSourceFor, normaliseStreamBase, forgetDuration, placeholderMediaSource, recallDuration, recallFailure, recallIssued, recallStreams, rememberDuration, rememberIssued, rememberFailure, rememberStreams, runtimeTicksFrom, streamClient, streamsState, streamUserAgent, toNotice, toPlayable, type StreamClient } from './streams';
+import { fetchAddonSubtitles, formatOf, pickStreamFirst, type PreferredLanguages, recallOffered, rememberOffered, subtitleBody, subtitleCodecFor, subtitleExtensionOf, subtitleFormatFor, subtitleLanguage, type SubtitleTrack } from './subtitles';
+import { subtitleLanguageName, subtitleMenuTitles } from './subtitles';
+import { heldNextUp, memoNextUp, resumeSnapshot, resumeUserData } from './resume';
 import { animeSequels } from './sequels';
+import { listSeasonFingerprints, saveSeasonFingerprint } from './fingerprints';
 import { isAnimeTitle, showIdentity } from './canonicalIds';
 import { keepsAnimeOnly, sourceFor } from './trackerSource';
 import { refreshSeriesIndex, seriesIndex, warmSeriesIndex } from './episodeIndex';
 import { authorizeQuickConnect, claimQuickConnect, initiateQuickConnect, quickConnectResult, readQuickConnect } from './quickConnect';
 import { playbackAllowed, viewingTimeZone } from './viewingHours';
 import { avatarTag, keepsUnderProfileCap, listProfiles, profileById, profileByName, profileByUserId, profileKey, profileTags, scopeConfigToProfile, type Profile } from './profiles';
-import { malEpisodeFor, segmentId, segmentsFor, type SegmentType } from './segments';
+import { itemSegments, segmentId, type SegmentType } from './segments';
 import { hasCreditDate, personByName, personCredits, resolvePerson, similarTitles } from './people';
 import { titleCards } from '../titleCards';
-import { allBoxSets, boxSetGenres, boxSetMembers, boxSetsDeep, boxSetsFor, boxSetsUnder, collectionById, collectionView, folderById } from './collections';
-import { entryItemType, setWatchlisted, watchlistEntries, watchlistItems } from './watchlist';
+import { allBoxSets, boxSetGenres, boxSetMembers, boxSetsDeep, boxSetsFor, boxSetsUnder, collectionById, collectionView, folderById, type MembersPage } from './collections';
+import { applyWatchlistState, entryItemType, orderWatchlist, setWatchlisted, watchlistEntries, watchlistItems } from './watchlist';
+import { asksForFavourites, asksForResumable, carriesProviderId, chainPicks, excludedKey, excludedTitles, facetsOf, imdbKindsOf, listTotal, oneTitlePerNumber, providerIdsAsked, studioFilterOf, titleIdsFor, withoutTitles, yearItems } from './libraryFilters';
+import { studioListing, yearListing } from './discoverPages';
+import { hasTmdbKey } from '../getTmdb';
 import { applyRatings, applyWatchedState, finishedSeries, ownNextUpRows, seriesCountsAmong, upcomingFollowed, watchedAmong, watchedHistory, watchedSnapshot, type NextUpRow, type UpcomingRow } from './watched';
-import { cachedArtwork } from './artwork';
+import { cachedArtwork, heldArtwork, type Artwork } from './artwork';
 import { oneIdAsked, withCriticRatings } from './criticRatings';
 import { ImageQueueFull, SIZED_WIDTH, imageQueueFull, inImageSlot, shrinkToWidth, widthStep } from '../posterCache/resize';
 import { IMAGE_CSP } from '../posterCache/proxyResponse';
 import { registerStubs } from './stubs';
+import { createAddonReader, hash as addonHash } from './addonReader';
+import { liveTvEnabled, liveTvFor, liveTvReady, liveTvRecall, type GateDeps } from './livetv/gate';
+import { registerLiveTv } from './livetv/routes';
+import { liveAllowed, liveFavourite, liveGroups, liveItem, livePlayback, liveSearch, liveTvViewFor, type HandlerDeps } from './livetv/handlers';
+import { livePrimaryKind, liveTvViewId } from './livetv/items';
+import { liveReportGuard } from './livetv/reports';
+import { asDefault, createLivePins, liveSourceIds, pickLive, pinScope, sourcesNamed } from './livetv/sources';
+import { GONE, placementFor } from './livetv/lineup';
+import { addonFetch, addonFetchMaxBytes, readCappedResponse } from '../../utils/outboundGuard';
+import { answerPlaylistListing, hasPlaylists, playlistAsItem, playlistConcurrency, playlistImages, playlistsFolder, registerPlaylistRoutes, type PlaylistRouteDeps } from './playlists';
 import { noteWantsPeople } from './viewer';
+import { absoluteNumberOf, episodeFileIndex } from './packFiles';
 import { decodeCursor, exportRow, findUser, historyPage, historyUsers, isEpisodeVideo, itemIdForVideo, userByKey, videoIdsOf } from './history';
-import { forgetUserSettings, liveSessionsFor, recordPlayed, recordPlayedUpTo, recordPlaying, recordProgress, recordStopped, recordUnplayed, recordUserData, sessionTouchDue, touchSessions, type LiveSession } from './playstate';
+import { audioLanguagesFor, clientPlayedAt, forgetUserSettings, liveSessionsFor, recordPlayed, recordPlayedUpTo, recordLiveWatching, recordPlaying, recordProgress, recordStopped, recordUnplayed, recordUserData, sessionTouchDue, subtitleLanguagesFor, touchSessions, type LiveSession } from './playstate';
 
 const database: any = require('../database');
 
 const logger = consola.withTag('Jellyfin');
+
+const NUMERIC_ORDER = new Intl.Collator(undefined, { numeric: true });
+const NEXT_UP_LOOKAHEAD = 3;
+// A film out longer than this with no release dates on hand is taken as out at home too.
+const HOME_RELEASE_LOOKBACK_MS = 365 * 24 * 60 * 60 * 1000;
 
 function maxMediaSources(): number {
   return envInt('JELLYFIN_MAX_MEDIA_SOURCES', 50, 1);
@@ -84,7 +122,7 @@ function seriesVideosOf(meta: any): Map<string, any[]> {
  * id, by its aliases, by the meta's own id with the row's numbering, and last
  * by season and episode number alone.
  */
-async function locateEpisode(episodes: any[], videoId: string, mediaType: string, metaId: string): Promise<any | undefined> {
+async function locateEpisode(episodes: any[], videoId: string, mediaType: string, metaId: string, config: any = {}): Promise<any | undefined> {
   const byId = (id: string) => {
     const parsed = parseStremioId(id);
     if (!parsed) return undefined;
@@ -96,7 +134,7 @@ async function locateEpisode(episodes: any[], videoId: string, mediaType: string
   let found = byId(videoId);
   if (found) return found;
   const { videoIdAliases } = require('./aliases');
-  for (const alias of await videoIdAliases(videoId)) {
+  for (const alias of await videoIdAliases(videoId, config)) {
     found = byId(alias);
     if (found) return found;
   }
@@ -113,24 +151,24 @@ async function locateEpisode(episodes: any[], videoId: string, mediaType: string
   );
 }
 
-async function videoForEpisode(meta: any, descriptor: any): Promise<any | null> {
+async function videoForEpisode(meta: any, descriptor: any, config: any = {}): Promise<any | null> {
   const direct = findEpisodeVideo(meta, descriptor);
   if (direct) return direct;
   const { stremioIdFor } = require('./idsCodec');
   const { videoIdAliases } = require('./aliases');
   const videoId = stremioIdFor(descriptor);
   if (!videoId) return null;
-  const wanted = new Set<string>([videoId, ...(await videoIdAliases(videoId))]);
+  const wanted = new Set<string>([videoId, ...(await videoIdAliases(videoId, config))]);
   return (Array.isArray(meta?.videos) ? meta.videos : []).find((video: any) => wanted.has(String(video?.id))) ?? null;
 }
 
-async function episodeForDescriptor(episodes: any[], descriptor: any, wanted: string, metaId: string): Promise<any | undefined> {
+async function episodeForDescriptor(episodes: any[], descriptor: any, wanted: string, metaId: string, config: any = {}): Promise<any | undefined> {
   const exact = episodes.find((episode: any) => episode.Id === wanted);
   if (exact) return exact;
   const { stremioIdFor } = require('./idsCodec');
   const videoId = stremioIdFor(descriptor);
   if (videoId) {
-    const linked = await locateEpisode(episodes, videoId, descriptor.t, metaId);
+    const linked = await locateEpisode(episodes, videoId, descriptor.t, metaId, config);
     if (linked) return linked;
   }
   return episodes.find((episode: any) => episode.IndexNumber === descriptor.e && episode.ParentIndexNumber === descriptor.s);
@@ -138,7 +176,7 @@ async function episodeForDescriptor(episodes: any[], descriptor: any, wanted: st
 
 // The episode a video id names, built alone when it names one exactly; anything
 // looser builds the series and locates as locateEpisode always has.
-async function locateOneEpisode(meta: any, mediaType: string, seriesId: string, serverId: string, videoId: string): Promise<any | undefined> {
+async function locateOneEpisode(meta: any, mediaType: string, seriesId: string, serverId: string, videoId: string, config: any = {}): Promise<any | undefined> {
   const parsed = parseStremioId(videoId);
   if (parsed) {
     const descriptor: any = { k: 'episode', t: mediaType, i: parsed.base, s: parsed.season, e: parsed.episode as number };
@@ -148,19 +186,19 @@ async function locateOneEpisode(meta: any, mediaType: string, seriesId: string, 
       if (episode.Id === encodeJellyfinId(descriptor)) return episode;
     }
   }
-  return locateEpisode(buildEpisodes(meta, mediaType, seriesId, serverId, null), videoId, mediaType, String(meta.id));
+  return locateEpisode(buildEpisodes(meta, mediaType, seriesId, serverId, null), videoId, mediaType, String(meta.id), config);
 }
 
 // Builds only the episode an id names; anything short of an exact match builds
 // the whole series and matches as episodeForDescriptor always has.
-async function episodeItemFor(meta: any, descriptor: any, seriesId: string, serverId: string, wanted: string): Promise<any | undefined> {
+async function episodeItemFor(meta: any, descriptor: any, seriesId: string, serverId: string, wanted: string, config: any = {}): Promise<any | undefined> {
   const video = findEpisodeVideo(meta, descriptor);
   if (video) {
     const episode = buildEpisode(meta, video, descriptor.t, seriesId, serverId);
     if (episode.Id === wanted) return episode;
   }
   const episodes = buildEpisodes(meta, descriptor.t, seriesId, serverId, null);
-  return episodeForDescriptor(episodes, descriptor, wanted, String(meta.id));
+  return episodeForDescriptor(episodes, descriptor, wanted, String(meta.id), config);
 }
 
 // An anime episode's id names its own entry; the library may group the show under an IMDb id.
@@ -178,7 +216,7 @@ async function seriesForEpisode(userUUID: string, config: any, descriptor: any):
     const imdb = mapping?.imdb_id;
     if (imdb) {
       const meta = await fetchMeta(userUUID, 'series', String(imdb));
-      if (meta && (await videoForEpisode(meta, descriptor))) {
+      if (meta && (await videoForEpisode(meta, descriptor, config))) {
         return { meta, seriesId: encodeJellyfinId({ k: 'series', t: descriptor.t, i: String(meta.id) }) };
       }
     }
@@ -187,8 +225,12 @@ async function seriesForEpisode(userUUID: string, config: any, descriptor: any):
   return meta ? { meta, seriesId: encodeSeriesId(descriptor) } : null;
 }
 
-async function nowPlayingItem(userUUID: string, config: any, serverId: string, itemId: string): Promise<any | null> {
+/** A channel as the asking client sees it, for live TV; null where it is not offered. */
+type ChannelLookup = (descriptor: any) => Promise<any | null>;
+
+async function nowPlayingItem(userUUID: string, config: any, serverId: string, itemId: string, channel?: ChannelLookup): Promise<any | null> {
   const descriptor = await decodeJellyfinId(itemId);
+  if (descriptor?.k === 'channel') return channel ? channel(descriptor) : null;
   if (descriptor?.k === 'movie') {
     const meta = await fetchMeta(userUUID, 'movie', descriptor.i);
     if (!meta) return null;
@@ -200,7 +242,7 @@ async function nowPlayingItem(userUUID: string, config: any, serverId: string, i
   const found = await seriesForEpisode(userUUID, config, descriptor);
   if (!found) return null;
   const wanted = normaliseJellyfinId(itemId);
-  return (await episodeItemFor(found.meta, descriptor, found.seriesId, serverId, wanted)) ?? null;
+  return (await episodeItemFor(found.meta, descriptor, found.seriesId, serverId, wanted, config)) ?? null;
 }
 
 type ActivityCounts = { byKey: Map<string, any>; favourites: Map<string, number> };
@@ -231,7 +273,7 @@ function activityCounts(userUUID: string, config: any): Promise<ActivityCounts> 
 }
 
 /** What each device is playing, from its last progress report, as a Jellyfin session carries it. */
-async function withNowPlaying(userUUID: string, config: any, serverId: string, sessions: any[]): Promise<void> {
+async function withNowPlaying(userUUID: string, config: any, serverId: string, sessions: any[], channel?: ChannelLookup): Promise<void> {
   const profile = profileKey(config);
   const window = envInt('JELLYFIN_DASHBOARD_LIVE_SECONDS', 120, 10) * 1000;
   const now = Date.now();
@@ -243,7 +285,7 @@ async function withNowPlaying(userUUID: string, config: any, serverId: string, s
   await Promise.all(sessions.map(async (session) => {
     const live = playing.get(String(session.DeviceId));
     if (!live) return;
-    const item = await nowPlayingItem(userUUID, config, serverId, live.itemId).catch(() => null);
+    const item = await nowPlayingItem(userUUID, config, serverId, live.itemId, channel).catch(() => null);
     if (!item) return;
     session.NowPlayingItem = item;
     session.PlayState = playStateOf(live);
@@ -264,7 +306,7 @@ function playStateOf(live: LiveSession): any {
 }
 
 /** What every user of the account is playing now, one session per device. */
-async function playingSessions(userUUID: string, config: any, serverId: string): Promise<any[]> {
+async function playingSessions(userUUID: string, config: any, serverId: string, channel?: ChannelLookup): Promise<any[]> {
   const window = envInt('JELLYFIN_DASHBOARD_LIVE_SECONDS', 120, 10) * 1000;
   const now = Date.now();
   const seen = new Set<string>();
@@ -277,7 +319,7 @@ async function playingSessions(userUUID: string, config: any, serverId: string):
     const viewer = profileById(config, userUUID, s.viewer ?? (s.profile || null));
     const scoped = scopeConfigToProfile({ ...config }, userUUID, viewer.id);
     scoped.userUUID = userUUID;
-    const item = await nowPlayingItem(userUUID, scoped, serverId, s.itemId).catch(() => null);
+    const item = await nowPlayingItem(userUUID, scoped, serverId, s.itemId, channel).catch(() => null);
     if (!item) return null;
     const client = { client: s.app?.client ?? 'Unknown', device: s.app?.device ?? 'Unknown', deviceId: s.device!, version: s.app?.version ?? '0.0.0' };
     return { ...sessionInfo(viewer.userId, serverId, viewer.name, client), NowPlayingItem: item, PlayState: playStateOf(s) };
@@ -335,17 +377,83 @@ async function playedPick(req: any, userUUID: string, config: any, type: string,
   };
 }
 
-function userFor(profile: Profile, serverId: string, configuration?: any): any {
+function favouritePick(req: any, userUUID: string, config: any, type: string, serverId: string, parentId: string): { pick?: (metas: any[]) => Promise<any[]>; key: string } {
+  if (!asksForFavourites(req.query, clientHasOwnWatchlist())) return { key: '' };
+  // Read once for the request, not once for every page the walk judges.
+  let entries: Promise<any[]> | undefined;
+  return {
+    key: '|favourite',
+    pick: async (metas: any[]) => {
+      entries ??= watchlistEntries(userUUID, config, Number.MAX_SAFE_INTEGER, true).then((read) => read.entries);
+      const built = metas.map((meta: any) => metaToBaseItem(meta, type, serverId, parentId));
+      const descriptors = new Map<string, any>();
+      await Promise.all(built.map(async (item: any) => {
+        const descriptor = await decodeJellyfinId(String(item.Id));
+        if (descriptor) descriptors.set(String(item.Id), descriptor);
+      }));
+      await applyWatchlistState(built, userUUID, config, descriptors, await entries);
+      return metas.filter((_: any, i: number) => built[i].UserData?.IsFavorite === true);
+    },
+  };
+}
+
+async function resumablePick(req: any, userUUID: string, config: any, type: string, serverId: string, parentId: string): Promise<{ pick?: (metas: any[]) => Promise<any[]>; key: string }> {
+  if (!asksForResumable(req.query)) return { key: '' };
+  const snapshot = await watchedSnapshot(userUUID, config);
+  return {
+    key: '|resumable',
+    pick: async (metas: any[]) => {
+      const built = metas.map((meta: any) => metaToBaseItem(meta, type, serverId, parentId));
+      await applyWatchedState(built, snapshot, userUUID, profileKey(config), config);
+      return metas.filter((_: any, i: number) => Number(built[i].UserData?.PlaybackPositionTicks) > 0);
+    },
+  };
+}
+
+const LIVE_MANIFEST_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+const liveTvGate: GateDeps = {
+  enabled: liveTvEnabled,
+  capped: hasAgeRatingCap,
+  baseFor: (config: any) => normaliseStreamBase(config?.jellyfinStreamUrl || ''),
+  addon: createAddonReader({
+    userAgent: () => streamUserAgent(),
+    fetch: addonFetch,
+    readBody: (response) => readCappedResponse(response, addonFetchMaxBytes()),
+    store: redis
+      ? { get: (key) => redis!.get(key), set: (key, value) => redis!.set(key, value, 'EX', LIVE_MANIFEST_TTL_SECONDS) }
+      : undefined,
+  }),
+};
+
+const livePins = createLivePins();
+
+async function userFor(
+  profile: Profile,
+  serverId: string,
+  configuration?: any,
+  owner?: { config: any; userUUID: string },
+  { liveTv = true }: { liveTv?: boolean } = {}
+): Promise<any> {
   const user = userDto(profile.userId, serverId, profile.name, avatarTag(profile));
   if (configuration && typeof configuration === 'object') user.Configuration = { ...user.Configuration, ...configuration };
   if (profile.downloads === false) user.Policy = { ...user.Policy, EnableContentDownloading: false };
+  const scoped = owner?.config ? scopeConfigToProfile({ ...owner.config }, owner.userUUID, profile.id ?? null) : null;
+  // SyncPlay refuses a user held to an age rating, so the app is told not to offer it.
+  if (scoped && hasAgeRatingCap(scoped)) {
+    user.Policy = { ...user.Policy, SyncPlayAccess: 'None' };
+  }
+  if (liveTv && scoped) {
+    await liveTvRecall(liveTvGate, scoped);
+    user.Policy = { ...user.Policy, EnableLiveTvAccess: liveTvFor(liveTvGate, scoped) !== null };
+  }
   return user;
 }
 
 const USER_CONFIGURATION_ID = 'user-configuration';
 
 const CACHEABLE_PATH =
-  /^\/(items\/[^/]+\/images|persons\/[^/]+\/images|userimage|users\/[^/]+\/images|images\/general|videos\/)/i;
+  /^\/(items\/[^/]+\/images\/|persons\/[^/]+\/images|userimage|users\/[^/]+\/images|images\/general|videos\/)/i;
 
 function landingPage(req: any): string {
   const origin = `${req.protocol}://${req.get('host')}`;
@@ -384,23 +492,63 @@ const streamCacheKey = (userUUID: string, profile: string, type: string, id: str
 export type NextUpSource = 'server' | 'tracker' | 'sequel';
 
 export interface NextUpStep {
-  outcome: 'shown' | 'caught-up' | 'airs-later' | 'no-air-date' | 'missing-episode' | 'no-meta' | 'finished' | 'dropped' | 'not-anime' | 'rating-cap' | 'duplicate';
+  outcome: 'shown' | 'caught-up' | 'airs-later' | 'no-air-date' | 'missing-episode' | 'no-meta' | 'finished' | 'dropped' | 'on-hold' | 'not-anime' | 'rating-cap' | 'duplicate';
   next?: { season: number | null; number: number | null; name: string | null };
   from?: { season: number | null; number: number | null; name: string | null };
   airsAt?: number;
   episodes?: number;
   watched?: number;
   total?: number;
+  left?: number;
+  leftMs?: number | null;
+  newAt?: number | null;
   meta?: any;
 }
 
 type NextUpTrace = (row: any, source: NextUpSource, step: NextUpStep) => void;
 
 let nextUpTracer: ((userUUID: string, config: any, trace: NextUpTrace) => Promise<any[]>) | null = null;
-let calendarReader: ((userUUID: string, config: any, from: number, to: number) => Promise<any[]>) | null = null;
+let calendarReader: ((userUUID: string, config: any, from: number, to: number, withFilms?: boolean) => Promise<any[]>) | null = null;
+let titleReader: ((userUUID: string, config: any, itemId: string) => Promise<{ meta: any; item: any; episodes: any[]; seasons: any[] } | null>) | null = null;
+let searchReader: {
+  catalogs: (userUUID: string, config: any) => Promise<Array<{ id: string; type: string; name: string }>>;
+  run: (userUUID: string, config: any, catalog: { id: string; type: string }, term: string) => Promise<any[]>;
+} | null = null;
 
-export async function readCalendar(userUUID: string, config: any, from: number, to: number): Promise<any[] | null> {
-  return calendarReader ? calendarReader(userUUID, config, from, to) : null;
+export async function searchCatalogs(userUUID: string, config: any): Promise<Array<{ id: string; type: string; name: string }>> {
+  return searchReader ? searchReader.catalogs(userUUID, config) : [];
+}
+
+export async function runSearchCatalog(userUUID: string, config: any, catalog: { id: string; type: string }, term: string): Promise<any[]> {
+  return searchReader ? searchReader.run(userUUID, config, catalog, term) : [];
+}
+
+let personReader: {
+  detail: (userUUID: string, config: any, personId: string) => Promise<{ item: any; credits: any[] } | null>;
+  titles: (userUUID: string, config: any, personId: string, types: string | undefined, roles: string[], start: number, take: number, ascending: boolean) => Promise<{ items: any[]; total: number; next: number }>;
+} | null = null;
+
+export async function readPerson(userUUID: string, config: any, personId: string): Promise<{ item: any; credits: any[] } | null> {
+  return personReader ? personReader.detail(userUUID, config, personId) : null;
+}
+
+export async function readPersonTitles(userUUID: string, config: any, personId: string, types: string | undefined, roles: string[], start: number, take: number, ascending: boolean): Promise<{ items: any[]; total: number; next: number }> {
+  return personReader ? personReader.titles(userUUID, config, personId, types, roles, start, take, ascending) : { items: [], total: 0, next: start };
+}
+
+export async function readTitle(userUUID: string, config: any, itemId: string): Promise<{ meta: any; item: any; episodes: any[]; seasons: any[] } | null> {
+  return titleReader ? titleReader(userUUID, config, itemId) : null;
+}
+
+let itemsReader: ((req: any, ids: string[]) => Promise<any[]>) | null = null;
+
+/** Items by id as a client's listing has them, for a request made on its behalf. */
+export async function readItems(req: any, ids: string[]): Promise<any[]> {
+  return itemsReader ? itemsReader(req, ids) : [];
+}
+
+export async function readCalendar(userUUID: string, config: any, from: number, to: number, withFilms = false): Promise<any[] | null> {
+  return calendarReader ? calendarReader(userUUID, config, from, to, withFilms) : null;
 }
 
 const episodeLabel = (episode: any) => ({
@@ -418,6 +566,28 @@ export async function explainNextUp(userUUID: string, config: any, trace: NextUp
 export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): any {
   const loginRateLimit = options.loginRateLimit || ((_req: any, _res: any, next: any) => next());
   const router = express.Router({ mergeParams: true, caseSensitive: false });
+
+  const syncPlay: SyncPlayDeps = {
+    loadConfig,
+    profileFor: sessionProfile,
+    profileKey,
+    clientInfo,
+    nowPlaying: async (req, config) => {
+      const deviceId = clientInfo(req).deviceId;
+      const profile = profileKey(config);
+      const window = envInt('JELLYFIN_DASHBOARD_LIVE_SECONDS', 120, 10) * 1000;
+      const now = Date.now();
+      const live = (await liveSessionsFor(req.params.userUUID)).find((s) => s.profile === profile && s.device === deviceId && now - s.at <= window);
+      return live ? { itemId: live.itemId, positionTicks: live.positionMs * 10000, paused: live.paused, at: live.at } : null;
+    },
+    decode: decodeJellyfinId,
+    restricted: hasAgeRatingCap,
+    store: createRedisStore(redis),
+    push: pushToDevice,
+    liveDevices,
+  };
+  onDeviceGone((userUUID, profile, deviceId) => deviceGone(syncPlay, userUUID, profile, deviceId));
+  onDeviceBack((userUUID, profile, deviceId) => deviceBack(syncPlay, userUUID, profile, deviceId));
 
   router.use(express.json({ limit: '1mb', type: ['application/json', 'text/json', 'application/*+json'] }));
   router.use(express.urlencoded({ extended: false }));
@@ -494,18 +664,19 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     };
   };
 
-  const seenClients = new Set<string>();
+  const seenClients = new LRUCache<string, true>({ max: 2000 });
   router.use((req: any, res: any, next: any) => {
     const info = clientInfo(req);
     const label = `${info.client} | ${info.device}`;
     if (!seenClients.has(label) && info.client !== 'Unknown') {
-      seenClients.add(label);
+      seenClients.set(label, true);
       logger.info(`Client seen: ${label} (${info.version})`);
     }
     const started = Date.now();
     res.on('finish', () => {
       const from = info.client !== 'Unknown' ? `${label} (${info.version})` : `ua ${req.get('user-agent') || 'none'}`;
-      logger.debug(`${req.method} ${String(req.originalUrl || '').split('?')[0]} ${res.statusCode} ${Date.now() - started}ms from ${from}`);
+      const fields = [req.query?.Fields, req.query?.fields].flat().filter((value) => value != null).join(',');
+      logger.debug(`${req.method} ${String(req.originalUrl || '').split('?')[0]} ${res.statusCode} ${Date.now() - started}ms from ${from}${fields ? ` Fields=${fields}` : ''}`);
     });
     const appleTv = APPLE_TV.test(info.client) || APPLE_TV.test(info.device);
     const send = (body: any) => {
@@ -530,6 +701,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   router.get('/System/Info/Public', (req: any, res: any) => {
     res.json({ ...publicSystemInfo(serverIdFor(req.params.userUUID), baseFor(req)), aiostreams: extensionInfo(localAddress(req)) });
   });
+
+  registerSyncPlayPublic(router);
 
   router.all('/System/Ping', (_req: any, res: any) => {
     res.json(SERVER_NAME);
@@ -578,7 +751,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return;
     }
     const serverId = serverIdFor(userUUID);
-    res.json(listProfiles(config, userUUID).map((p) => userFor(p, serverId)));
+    res.json(await Promise.all(listProfiles(config, userUUID).map((p) => userFor(p, serverId, undefined, { config, userUUID }, { liveTv: false }))));
   });
 
   // Anonymous, like item art: a client renders it with a plain image tag.
@@ -603,9 +776,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   const signIn = async (req: any, res: any, userUUID: string, config: any, profile: Profile): Promise<void> => {
     const serverId = serverIdFor(userUUID);
     const token = await mintToken(userUUID, profile.id);
+    // Known before the client can open a socket with only this token.
+    rememberTokenDevice(userUUID, token, clientInfo(req));
 
     res.json({
-      User: userFor(profile, serverId),
+      User: await userFor(profile, serverId, undefined, { config, userUUID }),
       SessionInfo: sessionInfo(profile.userId, serverId, profile.name, clientInfo(req)),
       AccessToken: token,
       ServerId: serverId,
@@ -674,6 +849,9 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   });
 
   router.post('/Sessions/Logout', async (req: any, res: any) => {
+    if (req.jellyfin?.authenticated) {
+      await leaveOnLogout(req, syncPlay).catch((error: any) => logger.debug(`SyncPlay leave on sign-out failed: ${error?.message || error}`));
+    }
     await revokeToken(req.jellyfin?.token);
     res.status(204).end();
   });
@@ -689,6 +867,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   // --- Authenticated surface ---
 
   router.use(requireAuth);
+  // Artwork passes requireAuth without a token check, so only a request that signed in is remembered.
+  router.use((req: any, _res: any, next: any) => {
+    if (req.jellyfin?.authenticated) rememberTokenDevice(req.jellyfin.userUUID, extractToken(req), clientInfo(req));
+    next();
+  });
 
   router.get('/System/Info', (req: any, res: any) => {
     res.json({ ...systemInfo(serverIdFor(req.params.userUUID), baseFor(req)), aiostreams: extensionInfo(localAddress(req)) });
@@ -708,12 +891,12 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return;
     }
     const serverId = serverIdFor(userUUID);
-    res.json(listProfiles(config, userUUID).map((profile) => ({
-      user: userFor(profile, serverId),
+    res.json(await Promise.all(listProfiles(config, userUUID).map(async (profile) => ({
+      user: await userFor(profile, serverId, undefined, { config, userUUID }),
       avatar: profile.avatar,
       hidden: false,
       needs: switchNeeds(req, profile),
-    })));
+    }))));
   });
 
   router.post('/AIOStreams/Token', loginRateLimit, async (req: any, res: any) => {
@@ -744,14 +927,14 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const users = historyUsers(config, userUUID, caller);
     const [{ byKey, favourites }, sessions] = await Promise.all([
       activityCounts(userUUID, config),
-      caller ? Promise.resolve([]) : playingSessions(userUUID, config, serverId),
+      caller ? Promise.resolve([]) : playingSessions(userUUID, config, serverId, channelFor(req)),
     ]);
     const main = listProfiles(config, userUUID)[0];
     res.json({
-      users: users.map((user) => {
+      users: await Promise.all(users.map(async (user) => {
         const row: any = byKey.get(user.key);
         return {
-          user: userFor(user.profile, serverId),
+          user: await userFor(user.profile, serverId, undefined, { config, userUUID }),
           avatar: user.profile.avatar,
           hidden: false,
           locked: Boolean(user.profile.pin),
@@ -760,7 +943,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
             ? { played: row?.played ?? 0, movies: row?.movies ?? 0, episodes: row?.episodes ?? 0, inProgress: row?.inProgress ?? 0, favorites: favourites.get(user.key) ?? 0, lastAt: row?.lastAt ?? null }
             : null,
         };
-      }),
+      })),
       sessions,
     });
   });
@@ -785,14 +968,19 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const limit = Math.min(Math.max(1, parseInt(String(req.query.limit ?? req.query.Limit ?? 50), 10) || 50), 200);
     const localOnly = String(req.query.source ?? '') === 'local';
     const serverId = serverIdFor(userUUID);
-    const { entries, cursor } = await historyPage(
+    const page = (from: string | undefined) => historyPage(
       (take, after) => database.listHistoryRows(userUUID, keys, { limit: take, after, localOnly }),
       (candidates) => mapWithConcurrency(candidates, envInt('JELLYFIN_DASHBOARD_DESCRIBE_CONCURRENCY', 8, 1), (entry) =>
         nowPlayingItem(userUUID, config, serverId, itemIdForVideo(entry.videoId)).catch(() => null)
       ),
       limit,
-      decodeCursor(req.query.cursor)
+      decodeCursor(from),
+      (videoIds, pagedThrough) => database.listHistoryRows(userUUID, keys, { limit: videoIds.length * keys.length, localOnly, videoIds, pagedThrough }),
+      config
     );
+    let { entries, cursor } = await page(req.query.cursor);
+    // An app can take an empty page for the end.
+    for (let skipped = 0; !entries.length && cursor && skipped < 20; skipped += 1) ({ entries, cursor } = await page(cursor));
     res.json({
       items: entries.map((entry) => {
         const episode = isEpisodeVideo(entry.videoId);
@@ -911,7 +1099,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const serverId = serverIdFor(userUUID);
     const config = await database.getUserConfig(userUUID);
     const profile = (req.params.userId && profileByUserId(config, userUUID, req.params.userId)) || sessionProfile(req, config);
-    res.json(userFor(profile, serverId, await storedConfiguration(req, profile)));
+    res.json(await userFor(profile, serverId, await storedConfiguration(req, profile), { config, userUUID }));
   };
   router.get('/Users/Me', meHandler);
 
@@ -931,22 +1119,33 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const userUUID = req.params.userUUID;
     const config = await database.getUserConfig(userUUID);
     const serverId = serverIdFor(userUUID);
-    res.json(listProfiles(config, userUUID).map((p) => userFor(p, serverId)));
+    res.json(await Promise.all(listProfiles(config, userUUID).map((p) => userFor(p, serverId, undefined, { config, userUUID }))));
   });
   router.get('/Users/:userId', meHandler);
 
-  const viewsHandler = async (req: any, res: any) => {
+  /** The libraries and, as in Jellyfin once the user has a playlist, their folder. */
+  const userViews = async (req: any, userUUID: string, serverId: string, config: any): Promise<any[]> => {
+    const [views, playlists] = await Promise.all([buildViews(userUUID, serverId, config), hasPlaylists(req, config)]);
+    return playlists ? [...views, playlistsFolder(serverId, null)] : views;
+  };
+
+  const viewsHandler = (withLiveTv: boolean) => async (req: any, res: any) => {
     const userUUID = req.params.userUUID;
     const config = await loadConfig(req);
     if (!config) {
       res.json(itemList([], 0, 0));
       return;
     }
-    const views = await buildViews(userUUID, serverIdFor(userUUID), config);
+    const [libraries] = await Promise.all([
+      userViews(req, userUUID, serverIdFor(userUUID), config),
+      withLiveTv ? liveTvRecall(liveTvGate, config) : undefined,
+    ]);
+    const liveView = withLiveTv ? liveTvViewFor(req, liveTv, config) : null;
+    const views = liveView ? [...libraries, liveView] : libraries;
     res.json(itemList(views, views.length, 0));
   };
-  router.get(['/Users/:userId/Views', '/UserViews'], viewsHandler);
-  router.get('/Library/MediaFolders', viewsHandler);
+  router.get(['/Users/:userId/Views', '/UserViews'], viewsHandler(true));
+  router.get('/Library/MediaFolders', viewsHandler(false));
 
   // Part of at least one client's startup, so a 404 here is fatal.
   router.get('/Library/VirtualFolders', async (req: any, res: any) => {
@@ -997,9 +1196,20 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const startIndex = Math.max(0, qInt(req, 'StartIndex', 0));
     const limit = Math.min(Math.max(1, qInt(req, 'Limit', 100)), 500);
     const includeItemTypes = req.query.IncludeItemTypes ?? req.query.includeItemTypes;
-    const parentId = req.query.ParentId ?? req.query.parentId;
+    const officialRatings = req.query.OfficialRatings ?? req.query.officialRatings;
+    const years = req.query.Years ?? req.query.years;
+    const studios = await studioFilterOf(req.query, decodeJellyfinId);
+    const extra = extraFiltersOf(req.query);
+    const walkedExtra = { ...extra, tags: null };
+    const excludedTitleIds = await excludedTitles(req.query, decodeJellyfinId);
+    const recursive = String(req.query.Recursive ?? req.query.recursive ?? '').toLowerCase() === 'true';
+    const rootParent = isRootParent(req.query.ParentId ?? req.query.parentId, userUUID);
+    const parentId = rootParent ? undefined : req.query.ParentId ?? req.query.parentId;
+    if (parentId && normaliseJellyfinId(String(parentId)) === liveTvViewId(liveTv)) {
+      res.json(itemList([], 0, startIndex));
+      return;
+    }
     const filters = String(req.query.Filters ?? req.query.filters ?? '');
-    const favouriteFlag = String(req.query.IsFavorite ?? req.query.isFavorite ?? '').toLowerCase() === 'true';
 
     const config = await loadConfig(req);
     if (!config) {
@@ -1009,10 +1219,42 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
     const serverId = serverIdFor(userUUID);
 
+    // A title by its IMDb, TMDB or TVDB id is built from that id, as sync tools look a title up, rather than found in a catalog.
+    const providerIds = providerIdsAsked(req.query);
+    if (providerIds) {
+      const wanted = new Set(String(includeItemTypes ?? '').split(',').map((t) => t.trim()).filter(Boolean));
+      const { cacheWrapGlobal } = require('../getCache');
+      const { find } = require('../getTmdb');
+      const kindsOf = (imdbId: string) => cacheWrapGlobal(`jf-imdb-kinds:${imdbId}`, () => imdbKindsOf(imdbId, (id) => find({ id, external_source: 'imdb_id' }, config)), 86400)
+        .catch(() => [] as Array<'movie' | 'series'>);
+      const imdbKinds = new Map(await Promise.all(providerIds.filter(({ provider }) => provider === 'imdb').map(async ({ id }) => [id, await kindsOf(id)] as const)));
+      const ids = titleIdsFor(providerIds, includeItemTypes, new Map([...imdbKinds].filter(([, kinds]) => kinds.length))).map(({ kind, id }) => encodeJellyfinId({ k: kind, t: kind, i: id }));
+      const built = ids.length ? await itemsForIds(req, ids, false, shelfConcurrency()) : [];
+      const seen = new Set<string>();
+      // Tried as a film and as a show, a number is kept only where it is that title's own.
+      const bothKinds = wanted.has('Movie') === wanted.has('Series');
+      const asked = new Set(filters.split(',').map((f) => f.trim()));
+      const carried = built
+        .filter((item: any) => (!wanted.size || wanted.has(item.Type)) && (!bothKinds || carriesProviderId(item, providerIds)) && !seen.has(item.Id) && seen.add(item.Id));
+      const items = (bothKinds ? oneTitlePerNumber(carried, providerIds) : carried)
+        .filter((item: any) => (!asked.has('IsPlayed') || item.UserData?.Played === true)
+          && (!asked.has('IsUnplayed') || item.UserData?.Played !== true)
+          && (!asked.has('IsResumable') || Number(item.UserData?.PlaybackPositionTicks) > 0))
+        .filter(keepsUnderProfileCap(config));
+      res.json(itemList(items.slice(startIndex, startIndex + limit), items.length, startIndex));
+      return;
+    }
+
+    // The playlist listing reads ParentId itself, so under the root it is handed a query without one.
+    const playlistReq = rootParent
+      ? Object.create(req, { query: { value: Object.fromEntries(Object.entries(req.query).filter(([key]) => key.toLowerCase() !== 'parentid')), enumerable: true } })
+      : req;
+    if (await answerPlaylistListing(playlistReq, res, playlistDeps, config)) return;
+
     // The watchlist, newest first, is every client's favourites; older clients ask for it by likes.
-    const ownWatchlist = clientHasOwnWatchlist();
-    const likesFilter = filters.split(',').map((f) => f.trim()).includes('Likes');
-    if (filters.includes('IsFavorite') || favouriteFlag || (ownWatchlist && likesFilter)) {
+    // Inside a catalog library it is that catalog's titles on the watchlist, filtered further down.
+    const inCatalogLibrary = parentId ? (await decodeJellyfinId(String(parentId)))?.k === 'view' : false;
+    if (asksForFavourites(req.query, clientHasOwnWatchlist()) && !inCatalogLibrary) {
       const started = Date.now();
       const wanted = includeItemTypes
         ? new Set(String(includeItemTypes).split(',').map((t) => t.trim()).filter(Boolean))
@@ -1023,10 +1265,13 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       }
       const { watchlistOrigins } = require('./dashboard');
       const origins = { WatchlistSources: watchlistOrigins(config) };
+      const sortBy = req.query.SortBy ?? req.query.sortBy;
+      const sortOrder = req.query.SortOrder ?? req.query.sortOrder;
       const shelved = await serverWatchlistItems(userUUID, config, serverId, wanted);
       if (shelved) {
-        await applyWatchedState(shelved, await watchedSnapshot(userUUID, config), userUUID, profileKey(config));
-        res.json({ ...itemList(shelved.slice(startIndex, startIndex + limit), shelved.length, startIndex), ...origins, WatchlistComplete: true });
+        const page = sortItems(shelved, sortBy, sortOrder).slice(startIndex, startIndex + limit);
+        await applyWatchedState(page, await watchedSnapshot(userUUID, config), userUUID, profileKey(config));
+        res.json({ ...itemList(page, shelved.length, startIndex), ...origins, WatchlistComplete: true });
         return;
       }
       const read = await watchlistEntries(userUUID, config);
@@ -1034,8 +1279,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         !wanted || wanted.has(entryItemType(entry))
       );
       const listed = Date.now() - started;
-      const page = entries.slice(startIndex, startIndex + limit);
-      const items = await watchlistItems(userUUID, config, serverId, page, shelfConcurrency());
+      const ordered = await orderWatchlist(userUUID, entries, sortBy, sortOrder, shelfConcurrency());
+      const items = await watchlistItems(userUUID, config, serverId, ordered.slice(startIndex, startIndex + limit), shelfConcurrency());
       await applyWatchedState(items, await watchedSnapshot(userUUID, config), userUUID, profileKey(config));
       const count = read.exhausted ? entries.length : Math.max(entries.length, startIndex + items.length + limit);
       logger.debug(`Favourites for ${userUUID} from ${clientInfo(req).client}/${clientInfo(req).version}: ${items.length} of ${count}, types ${includeItemTypes ?? 'any'}, from ${startIndex}, in ${Date.now() - started}ms (entries ${listed}ms)`);
@@ -1066,7 +1311,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         return null;
       });
       const items = built.filter(Boolean).filter(keepsUnderProfileCap(config));
-      await applyWatchedState(items, await watchedSnapshot(userUUID, config), userUUID, profileKey(config));
+      await applyWatchedState(items, await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config);
       res.json(itemList(items, picks.length, startIndex));
       return;
     }
@@ -1117,7 +1362,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         for (const watch of await database.listWatchesFor(userUUID, profile, rows.map((row) => String(row.video_id))).catch(() => [])) {
           finishedAt.set(watch.video_id, Math.max(finishedAt.get(watch.video_id) ?? 0, watch.watched_at));
         }
-        for (const group of (await groupBySpelling(rows)) as any[][]) {
+        for (const group of (await groupBySpelling(rows, config ?? {})) as any[][]) {
           if (group.some((row: any) => onTracker.has(String(row.video_id)))) continue;
           const row = group.find((r: any) => String(r.video_id).startsWith('tt')) ?? group[0];
           const videoId = String(row.video_id);
@@ -1141,11 +1386,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         }
       }
 
-      played.sort((a, b) => b.at - a.at || b.id.localeCompare(a.id, undefined, { numeric: true }));
       if (countOnly) {
         res.json(itemList([], played.length, startIndex));
         return;
       }
+      played.sort((a, b) => b.at - a.at || NUMERIC_ORDER.compare(b.id, a.id));
 
       const page = played.slice(startIndex, startIndex + limit);
       const shows = [...new Set(page.flatMap((entry) => (entry.kind === 'episode' && entry.metaId ? [entry.metaId] : [])))];
@@ -1163,10 +1408,10 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         const meta = await seriesIndex(userUUID, entry.metaId);
         if (!meta) return null;
         const mediaType = entry.mediaType === 'anime' ? 'anime' : 'series';
-        return (await locateOneEpisode(meta, mediaType, encodeJellyfinId({ k: 'series', t: mediaType, i: String(meta.id) }), serverId, entry.id)) ?? null;
+        return (await locateOneEpisode(meta, mediaType, encodeJellyfinId({ k: 'series', t: mediaType, i: String(meta.id) }), serverId, entry.id, config ?? {})) ?? null;
       });
       const items = built.filter(Boolean);
-      await applyWatchedState(items, snapshot, userUUID, profile);
+      await applyWatchedState(items, snapshot, userUUID, profile, config ?? undefined);
       const seen = new Set<string>();
       const shelf = items
         .filter((item: any) => item.UserData?.Played === true && !seen.has(item.Id) && seen.add(item.Id))
@@ -1182,20 +1427,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const idsRaw = req.query.Ids ?? req.query.ids;
     if (idsRaw) {
       const ids = String(idsRaw).split(',').map((id) => id.trim()).filter(Boolean);
-      const items: any[] = [];
-      for (const id of ids) {
-        const captured: any[] = [];
-        // query and params are prototype getters, so a spread would lose them.
-        const forged = Object.create(req, {
-          params: { value: { ...req.params, itemId: id, listed: true, lookup: ids.length === 1 }, enumerable: true },
-          query: { value: req.query, enumerable: true },
-        });
-        await singleItemHandler(
-          forged,
-          { json: (body: any) => captured.push(body), status: () => ({ json: () => undefined, end: () => undefined }) }
-        );
-        if (captured[0]?.Id) items.push(captured[0]);
-      }
+      const items = await itemsForIds(req, ids, ids.length === 1, shelfConcurrency());
       res.json(itemList(items, items.length, 0));
       return;
     }
@@ -1268,32 +1500,82 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     // Clients build search rows here, one call per section: /Search/Hints is
     // a single flat list with no way to express them.
     if (searchTerm) {
-      const kinds = includeItemTypes ? String(includeItemTypes).split(',').map((t) => t.trim()).filter(Boolean) : [];
+      const askedKinds = includeItemTypes ? String(includeItemTypes).split(',').map((t) => t.trim()).filter(Boolean) : [];
+      const live = await liveSearch(req, liveTv, { term: String(searchTerm), includeItemTypes: askedKinds, startIndex, limit });
+      if (live && !live.rest.length) {
+        res.json(itemList(live.items, live.total, startIndex));
+        return;
+      }
+      const kinds = live ? live.rest : askedKinds;
       const titleKinds = kinds.filter((kind) => kind !== 'Person');
-      const people = kinds.includes('Person') ? await peopleMatching(config, serverId, String(searchTerm)) : [];
-      const titles = kinds.length && !titleKinds.length ? [] : await searchAcross(
-        userUUID,
-        config,
-        serverId,
-        String(searchTerm),
-        startIndex + limit,
-        kinds.length ? titleKinds.join(',') : includeItemTypes
-      );
-      const found = [...people, ...titles];
+      const [people, titles] = await Promise.all([
+        kinds.includes('Person') ? peopleMatching(config, serverId, String(searchTerm)) : [],
+        kinds.length && !titleKinds.length ? [] : searchAcross(
+          userUUID,
+          config,
+          serverId,
+          String(searchTerm),
+          startIndex + limit,
+          kinds.length ? titleKinds.join(',') : includeItemTypes
+        ),
+      ]);
+      const found = [...people, ...titles, ...(live?.items ?? [])];
       const page = found.slice(startIndex, startIndex + limit);
-      await applyWatchedState(page.filter((item: any) => item.Type !== 'Person'), await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config, {
+      await applyWatchedState(page.filter((item: any) => item.Type !== 'Person' && item.Type !== 'TvChannel' && item.Type !== 'Program'), await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config, {
         indexWaitMs: envInt('JELLYFIN_SEARCH_INDEX_WAIT_MS', 3000, 0),
       });
-      res.json(itemList(page, found.length, startIndex));
+      res.json(itemList(page, people.length + titles.length + (live?.total ?? 0), startIndex));
       return;
     }
 
     if (!parentId) {
-      const recursive = String(req.query.Recursive ?? req.query.recursive ?? '')
-        .toLowerCase() === 'true';
+      // Resumable titles across every library are the resume shelf.
+      if (asksForResumable(req.query)) {
+        await resumeHandler(req, res);
+        return;
+      }
+
+      // A year asked across every library is TMDB's whole year, as a person is their whole filmography. A provider
+      // applies only the year or studio, so a request naming anything else as well is left to the walk, which applies
+      // it all. A provider that fails is reported rather than walked around, as the walk reads every catalog; without
+      // a TMDB key the walk is all there is.
+      const yearSet = wantedYears(years);
+      const onlyLink = !extras.genre && !officialRatings && !wantedTags(req.query.Tags ?? req.query.tags)
+        && extra.minRating === null && !extra.statuses && !extra.folders && !excludedTitleIds;
+      const linkLimit = limit > envInt('JELLYFIN_LIST_PAGE_MAX', 50, 20) * 2 ? envInt('JELLYFIN_LIST_PAGE_MAX', 50, 20) : limit;
+      const linkOptions = {
+        config,
+        userUUID,
+        serverId,
+        includeItemTypes,
+        sortBy: req.query.SortBy ?? req.query.sortBy,
+        sortOrder: req.query.SortOrder ?? req.query.sortOrder,
+        startIndex,
+        limit: linkLimit,
+      };
+      const answeredFromProvider = async (what: string, list: () => Promise<{ items: any[]; total: number } | null>): Promise<boolean> => {
+        let listed: { items: any[]; total: number } | null;
+        try {
+          listed = await list();
+        } catch (error: any) {
+          if (!hasTmdbKey(config)) {
+            logger.debug(`${what} fell back to the catalogs: ${error?.message || error}`);
+            return false;
+          }
+          logger.debug(`${what} failed: ${error?.message || error}`);
+          res.status(503).json({ Message: 'Service Unavailable' });
+          return true;
+        }
+        if (!listed) return false;
+        await applyWatchedState(listed.items, await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config);
+        res.json(itemList(listed.items, listed.total, startIndex));
+        return true;
+      };
+      if (studios && !yearSet && onlyLink && (await answeredFromProvider('Studio listing', () => studioListing({ ...linkOptions, filter: studios })))) return;
+      if (yearSet && !studios && onlyLink && (await answeredFromProvider(`Year listing for ${[...yearSet].join(',')}`, () => yearListing({ ...linkOptions, years: [...yearSet] })))) return;
 
       if (!recursive) {
-        const views = await buildViews(userUUID, serverId, config);
+        const views = await userViews(req, userUUID, serverId, config);
         res.json(itemList(views.slice(startIndex, startIndex + limit), views.length, startIndex));
         return;
       }
@@ -1311,7 +1593,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         return;
       }
 
-      const pool = (await getCatalogs(userUUID, config)).filter((catalog: any) => isBrowsable(catalog) && !requiresGenre(catalog)).filter((catalog: any) => {
+      let pool = (await getCatalogs(userUUID, config)).filter((catalog: any) => isBrowsable(catalog) && !requiresGenre(catalog)).filter((catalog: any) => {
         if (!wanted || !wanted.size) return true;
         const kind = collectionTypeFor(catalog.type);
         if (kind === 'movies') return wanted.has('Movie');
@@ -1319,12 +1601,20 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         return true;
       });
 
+      // Tags and sorting apply to the titles this walk gathers; no extra catalogs are read for them.
+      const tagged = wantedTags(req.query.Tags ?? req.query.tags);
+      const animeShelf = tagged?.size === 1 && tagged.has(ANIME_TAG) ? pool.filter((catalog: any) => isAnimeCatalogType(catalog.type)) : [];
+      if (animeShelf.length) pool = animeShelf;
+      const animeItems = new WeakSet<object>();
+
       const collected: any[] = [];
       let passed = 0;
       const tags = profileTags(config);
 
-      const typesKey = includeItemTypes ? String(includeItemTypes) : '';
+      const typesKey = `${listFilterKey(includeItemTypes, officialRatings, years, studios, walkedExtra)}${excludedKey(excludedTitleIds)}`;
       await warmCatalogLengths(userUUID, pool, extras, tags, typesKey);
+      // A filtered read its budget cut short, so titles may follow this page.
+      let truncated = false;
       for (const catalog of pool) {
         if (collected.length >= limit) break;
 
@@ -1341,28 +1631,36 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
           skip,
           limit - collected.length,
           extras,
-          includeTypesFilter(catalog.type, typesKey || undefined),
+          withoutTitles(includeTypesFilter(catalog.type, includeItemTypes ? String(includeItemTypes) : undefined, officialRatings, years, studios, walkedExtra), excludedTitleIds),
           tags,
           typesKey
-        ).catch(() => ({ items: [] as any[], hasMore: false }));
+        ).catch((): Window => ({ items: [], hasMore: false }));
 
         const viewId = encodeJellyfinId({ k: 'view', t: catalog.type, c: catalog.id });
         for (const meta of servedOrder(page.items, page)) {
           if (!meta?.id || collected.length >= limit) continue;
-          collected.push(metaToBaseItem(meta, catalog.type, serverId, viewId));
+          const item = metaToBaseItem(meta, catalog.type, serverId, viewId);
+          if (tagged && (isAnimeCatalogType(catalog.type) || isAnimeTitle(String(meta.id), item.Type === 'Movie' ? 'movie' : 'series'))) animeItems.add(item);
+          collected.push(item);
         }
 
-        if (page.hasMore) break;
+        if (page.hasMore) {
+          truncated = page.truncated === true;
+          break;
+        }
         passed += knownCatalogLength(userUUID, catalog, extras, tags, typesKey) ?? skip + page.items.length;
       }
 
-      const across = filterByIncludeTypes(
-        collected,
-        includeItemTypes ? String(includeItemTypes) : undefined
-      );
+      const across = sortItems(
+        filterByIncludeTypes(collected, includeItemTypes ? String(includeItemTypes) : undefined)
+          .filter((item: any) => !tagged || hasWantedTag(item, tagged, animeItems.has(item))),
+        req.query.SortBy ?? req.query.sortBy,
+        req.query.SortOrder ?? req.query.sortOrder
+      ).slice(0, limit);
       await applyWatchedState(across, await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config);
 
-      res.json(itemList(across, startIndex + across.length, startIndex));
+      // A cross-library row ends where it stops; only a filtered read its budget cut short stays open.
+      res.json(itemList(across, listTotal(startIndex, across.length, limit, { hasMore: truncated, truncated }), startIndex));
       return;
     }
 
@@ -1447,18 +1745,20 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         const titlesFrom = Math.max(0, startIndex - children.length);
         const room = folderLimit - ahead.length;
         const foldersOnly = wantedTypes.length > 0 && wantedTypes.every((t) => t === 'BoxSet');
-        const page = foldersOnly
+        const page: MembersPage = foldersOnly
           ? { items: [], hasMore: false }
           : room > 0
-          ? await boxSetMembers(userUUID, config, serverId, collection, folder, titlesFrom, room, includeItemTypes ? String(includeItemTypes) : undefined, extras.genre)
+          ? await boxSetMembers(userUUID, config, serverId, collection, folder, titlesFrom, room, includeItemTypes ? String(includeItemTypes) : undefined, extras.genre, officialRatings ? String(officialRatings) : undefined, { years, studios, extra })
           : { items: [], hasMore: true };
         await applyWatchedState(page.items, await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config);
         const items = [...ahead, ...page.items];
-        res.json(itemList(
-          items,
-          page.hasMore && items.length > 0 ? startIndex + items.length + folderLimit : startIndex + items.length,
-          startIndex
-        ));
+        // The folder's own child folders are listed before its titles, so they count towards how long it is.
+        const counted = {
+          ...page,
+          ...(page.listed !== undefined ? { listed: page.listed + children.length } : {}),
+          ...(page.length !== undefined ? { length: page.length + children.length } : {}),
+        };
+        res.json(itemList(items, listTotal(startIndex, items.length, folderLimit, counted), startIndex));
         return;
       }
 
@@ -1507,18 +1807,20 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const pageLimit = limit > pageCap * 2 ? pageCap : limit;
 
     const played = await playedPick(req, userUUID, config, catalog.type, serverId, String(parentId));
+    const favourite = favouritePick(req, userUUID, config, catalog.type, serverId, String(parentId));
+    const resumable = await resumablePick(req, userUUID, config, catalog.type, serverId, String(parentId));
+    const walkedTypes = includeItemTypes && !typesNarrowNothing(catalog, String(includeItemTypes)) ? String(includeItemTypes) : undefined;
     const window = await fetchWindow(
       userUUID,
       catalog,
       startIndex,
       pageLimit,
       extras,
-      includeTypesFilter(catalog.type, includeItemTypes ? String(includeItemTypes) : undefined),
+      withoutTitles(includeTypesFilter(catalog.type, walkedTypes, officialRatings, years, studios, extra), excludedTitleIds),
       profileTags(config),
-      `${includeItemTypes ? String(includeItemTypes) : ''}${played.key}`,
-      played.pick
+      `${listFilterKey(walkedTypes, officialRatings, years, studios, extra)}${excludedKey(excludedTitleIds)}${played.key}${favourite.key}${resumable.key}`,
+      chainPicks(played.pick, favourite.pick, resumable.pick)
     );
-    const hasMore = window.hasMore;
 
     const items = servedOrder(window.items, window)
       .filter((meta: any) => meta && meta.id)
@@ -1528,14 +1830,10 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const filtered = filterByIncludeTypes(items, includeItemTypes ? String(includeItemTypes) : undefined)
       .slice(0, pageLimit);
 
-    // Catalogs report no total, so one page of lookahead keeps the client asking
-    // and collapses to the truth once the catalog runs out.
-    const total = hasMore && filtered.length > 0
-      ? startIndex + filtered.length + pageLimit
-      : startIndex + filtered.length;
+    const total = listTotal(startIndex, filtered.length, pageLimit, window);
 
     await applyWatchedState(filtered, await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config);
-    res.json(itemList(filtered, total, startIndex));
+    res.json({ ...itemList(filtered, total, startIndex), ...(window.capped ? { FilterComplete: false } : {}) });
   });
 
   const genreNeeded = new Map<string, boolean>();
@@ -1556,17 +1854,36 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   const clientFor = (req: any, config: any): StreamClient | undefined =>
     streamClient(`${req.params.userUUID}:${profileKey(config)}`, clientInfo(req), req.get?.('user-agent'));
 
-  const headerSources = new WeakSet<any>();
+  const limitedSources = new WeakSet<any>();
 
   const resolveMediaSources = async (
     req: any,
     descriptor: any,
     runtimeTicks: number | null,
     refresh = false,
-    allowHeaders = false
+    support: PlaySupport = {}
   ): Promise<any[]> => {
     if (!descriptor || (descriptor.k !== 'movie' && descriptor.k !== 'episode')) return [];
+    const stremioId = stremioIdFor(descriptor);
+    if (!stremioId) return [];
+    const original = originalAudioFor(req, descriptor).catch(() => null);
+    return resolveSourcesFor(req, descriptor.k === 'movie' ? 'movie' : 'series', stremioId, runtimeTicks, { live: false, refresh, support, original });
+  };
 
+  const originalAudioFor = async (req: any, descriptor: any): Promise<string | null> => {
+    const wanted = await audioLanguagesFor(req.params.userUUID, req.jellyfin?.profileId ?? null, req.jellyfin?.config);
+    if (!wanted.some(isOriginalLanguage)) return null;
+    const meta = await fetchMeta(req.params.userUUID, descriptor.k === 'movie' ? 'movie' : 'series', descriptor.i);
+    return meta ? originalLanguage(meta) : null;
+  };
+
+  const resolveSourcesFor = async (
+    req: any,
+    stremioType: string,
+    stremioId: string,
+    runtimeTicks: number | null,
+    { live, cache = !live, refresh = false, support = {}, original }: { live: boolean; cache?: boolean; refresh?: boolean; support?: PlaySupport; original?: Promise<string | null> }
+  ): Promise<any[]> => {
     const config = await loadConfig(req);
     const base = normaliseStreamBase(config?.jellyfinStreamUrl || '');
     if (!base) {
@@ -1574,27 +1891,27 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return [];
     }
 
-    const stremioId = stremioIdFor(descriptor);
-    if (!stremioId) return [];
-
-    const stremioType = descriptor.k === 'movie' ? 'movie' : 'series';
     const client = clientFor(req, config);
-    const cacheKey = streamCacheKey(req.params.userUUID, profileKey(config), stremioType, stremioId, client);
+    const cacheKey = `${streamCacheKey(req.params.userUUID, profileKey(config), stremioType, stremioId, client)}${cache ? '' : `:${addonHash(base)}`}`;
 
     const streams =
-      (refresh ? undefined : recallStreams(cacheKey)) ??
+      (refresh || !cache ? undefined : recallStreams(cacheKey)) ??
       (await coalesce(cacheKey, async () => {
         const fetched = await fetchStreams(base, stremioType, stremioId, client);
-        if (fetched.streams.length) rememberStreams(cacheKey, fetched.streams);
+        if (fetched.streams.length && cache) rememberStreams(cacheKey, fetched.streams);
         if (fetched.failure) rememberFailure(cacheKey, fetched.failure);
         return fetched.streams;
       }));
 
+    const originalAudio = original ? await original : null;
     const seen = new Set<string>();
     const sources: any[] = [];
     const notices: any[] = [];
+    const cap = maxMediaSources();
+    const liveIds = cache ? null : liveSourceIds(stremioType, stremioId);
     for (const stream of streams) {
-      const playable = toPlayable(stream, allowHeaders);
+      if (sources.length >= cap && canPlay(stream, support)) continue;
+      const playable = toPlayable(stream, support);
       if (!playable) {
         if (!streamNoticesOffered()) continue;
         const notice = toNotice(stream);
@@ -1603,16 +1920,24 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         notices.push(placeholderMediaSource(notice.id, notice.name));
         continue;
       }
-      if (seen.has(playable.id)) continue;
-      seen.add(playable.id);
-      const source = mediaSourceFor(playable, runtimeTicks);
-      if (playable.needsHeaders) headerSources.add(source);
+      if (liveIds) {
+        const id = liveIds(playable);
+        if (!id) continue;
+        playable.id = id;
+      } else {
+        if (seen.has(playable.id)) continue;
+        seen.add(playable.id);
+        if (!playable.torrent && !playable.usenet) rememberIssued(playable.id, playable.url, playable.durationMs);
+      }
+      const source = mediaSourceFor(playable, runtimeTicks, { live, channel: !cache });
+      if (originalAudio) defaultToOriginalAudio(source, playable, originalAudio);
+      if (playable.needs) limitedSources.add(source);
       sources.push(source);
     }
 
-    logger.debug(`Streams ${stremioType}/${stremioId}: ${streams.length} offered, ${sources.length} playable, ${notices.length} to read`);
+    logger.debug(`Streams ${stremioType}/${stremioId}: ${streams.length} offered, ${sources.length} kept, ${notices.length} to read`);
     if (streams.length && !sources.length && !notices.length) rememberFailure(cacheKey, 'No playable stream for this title');
-    return [...sources.slice(0, maxMediaSources()), ...notices];
+    return [...sources, ...notices];
   };
 
   // What the picker says when a resolve leaves nothing to list.
@@ -1673,14 +1998,14 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
   // Subtitle addons answer IMDb ids, so an anime id is spelled that way first,
   // through the same anidb pivot the watch tracking uses.
-  const imdbVideoId = async (videoId: string, type: 'movie' | 'series'): Promise<string> => {
+  const imdbVideoId = async (videoId: string, type: 'movie' | 'series', config: any = {}): Promise<string> => {
     if (videoId.startsWith('tt')) return videoId;
     const idMapper: any = require('../id-mapper');
     const parsed = parseStremioId(videoId);
     if (!parsed) return videoId;
     if (type === 'series') {
       const { videoIdAliases } = require('./aliases');
-      const imdb = (await videoIdAliases(videoId)).find((alias: string) => alias.startsWith('tt'));
+      const imdb = (await videoIdAliases(videoId, config)).find((alias: string) => alias.startsWith('tt'));
       return imdb ?? videoId;
     }
     const numeric = parseInt(parsed.base.split(':')[1], 10);
@@ -1712,6 +2037,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const client = clientInfo(req).client;
     const config = await loadConfig(req);
     const base = normaliseStreamBase(config?.jellyfinStreamUrl || '');
+    let preferred: PreferredLanguages | undefined;
 
     for (const source of sources) {
       const file = fileFor(source);
@@ -1723,38 +2049,49 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         if (videoId) {
           const type = descriptor.k === 'movie' ? 'movie' : 'series';
           const seen = new Set(tracks.map((t) => t.url));
-          for (const track of await fetchAddonSubtitles(base, type, await imdbVideoId(videoId, type), file.hints, streamUserAgent())) {
+          for (const track of await fetchAddonSubtitles(base, type, await imdbVideoId(videoId, type, config ?? {}), file.hints, streamUserAgent())) {
             if (!seen.has(track.url)) tracks.push(track);
           }
         }
       }
       if (!tracks.length) continue;
 
-      // A subtitle addon answers with dozens of files per language; a menu wants a few of each.
-      const kept = pickSubtitles(
-        tracks.map((track) => ({ ...track, language: subtitleLanguage(track.lang, languageCode) })),
+      // A subtitle addon answers with dozens of files per language; a menu wants a few of each,
+      // and more of the languages the profile reads.
+      preferred ??= {
+        languages: (await subtitleLanguagesFor(userUUID, req.jellyfin?.profileId ?? null, req.jellyfin?.config))
+          .map((code) => subtitleLanguage(code, languageCode)),
+        perLanguage: envInt('JELLYFIN_SUBTITLES_PER_PREFERRED_LANGUAGE', 10, 1),
+      };
+      const kept = pickStreamFirst(
+        tracks.map((track) => {
+          const language = subtitleLanguage(track.lang, languageCode, track.langCode);
+          return { ...track, language, languageLabel: subtitleLanguageName(track.lang, languageName(language), track.langCode) };
+        }),
         envInt('JELLYFIN_SUBTITLES_PER_LANGUAGE', 3, 1),
-        envInt('JELLYFIN_SUBTITLES_MAX', 40, 1)
+        envInt('JELLYFIN_SUBTITLES_MAX', 40, 1),
+        (track) => track.languageLabel,
+        preferred
       );
 
       const streams: any[] = Array.isArray(source.MediaStreams) ? source.MediaStreams : [];
       const start = streams.length;
+      const titles = subtitleMenuTitles(kept, (track) => track.languageLabel);
       kept.forEach((track, i) => {
         const index = start + i;
         const format = subtitleFormatFor(opts.profile, client, subtitleExtensionOf(track.url));
         const url = `/Videos/${itemId}/${source.Id}/Subtitles/${index}/0/Stream.${format}${token}`;
-        const name = languageName(track.language) ?? track.lang;
-        const title = track.ordinal > 1 ? `${name} ${track.ordinal}` : name;
+        const { title, displayTitle } = titles[i];
         streams.push({
           Type: 'Subtitle',
           Index: index,
           Codec: subtitleCodecFor(format),
           Language: track.language,
           Title: title,
-          DisplayTitle: `${title} (external)`,
+          DisplayTitle: displayTitle,
           IsDefault: false,
-          IsForced: false,
-          IsHearingImpaired: false,
+          IsForced: !!track.forced,
+          IsHearingImpaired: !!track.hearingImpaired,
           IsOriginal: false,
           IsInterlaced: false,
           IsExternal: true,
@@ -1767,7 +2104,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         });
       });
       source.MediaStreams = streams;
-      rememberOffered(subtitleKey(userUUID, itemId, source.Id), kept);
+      rememberOffered(subtitleKey(userUUID, itemId, source.Id), kept, start);
     }
   };
 
@@ -1778,8 +2115,9 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     itemId: string
   ): Promise<void> => {
     const resolved = await withDefaultSourceId(
-      await resolveMediaSources(req, descriptor, item.RunTimeTicks ?? null),
-      itemId
+      await groupOrdered(req, itemId, await resolveMediaSources(req, descriptor, item.RunTimeTicks ?? null)),
+      itemId,
+      req
     );
     if (!resolved.length) {
       if (!Array.isArray(item.MediaSources) || !item.MediaSources.length) return;
@@ -1801,17 +2139,40 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
    * one has to carry the item guid rather than its own hash or nothing is
    * selectable.
    */
-  const withDefaultSourceId = async (sources: any[], itemId: string): Promise<any[]> => {
-    const first = sources.findIndex((source) => !headerSources.has(source));
+  const withDefaultSourceId = async (sources: any[], itemId: string, req?: any): Promise<any[]> => {
+    const first = sources.findIndex((source) => !limitedSources.has(source));
     if (first < 0) return sources;
     const id = normaliseJellyfinId(itemId);
     // A play report then names the item, not the hash the duration sits under.
     const ms = await recallDuration(sources[first].Id).catch(() => null);
     if (ms) rememberDuration(id, ms);
     else forgetDuration(id);
+    if (req) {
+      const config = await loadConfig(req).catch(() => null);
+      await noteDefaultSource(id, req.params.userUUID, profileKey(config), String(sources[first].Id ?? '')).catch(() => undefined);
+    }
     return sources.map((source, index) =>
       index === first ? { ...source, Id: id, ETag: id } : source
     );
+  };
+
+  // Before withDefaultSourceId, so the release a SyncPlay group plays is the one given the item's id.
+  const groupOrdered = async (req: any, itemId: string, sources: any[]): Promise<any[]> => {
+    const config = await loadConfig(req).catch(() => null);
+    if (!config || config.jellyfinMatchReleases === false || !sources.length) return sources;
+    try {
+      // Same rule withDefaultSourceId uses to pick the source given the item's id.
+      return await preferGroupRelease(syncPlay, await memberFor(req, syncPlay), config, itemId, sources, (s) => !limitedSources.has(s));
+    } catch {
+      return sources;
+    }
+  };
+
+  // A request naming the item by its own id gets the file PlaybackInfo gave that id,
+  // not one picked again from group state that may have moved on since.
+  const sameDefault = async (req: any, itemId: string, sources: any[]): Promise<any[]> => {
+    const config = await loadConfig(req).catch(() => null);
+    return recordedDefaultFirst(normaliseJellyfinId(itemId), req.params.userUUID, profileKey(config), sources).catch(() => sources);
   };
 
   const unwrapMarker = async (itemId: string): Promise<{ itemId: string; descriptor: any }> => {
@@ -1825,16 +2186,136 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     return (await decodeJellyfinId(value))?.k === 'marker' ? undefined : value;
   };
 
+  const liveTv: HandlerDeps = {
+    ...liveTvGate,
+    encodeId: encodeJellyfinId,
+    encodeProgramId,
+    decodeLiveId,
+    rememberImages,
+    imageTag,
+    placeholderMediaSource,
+    collectionFolder,
+    emptyUserData: EMPTY_USER_DATA,
+    itemList,
+    serverName: SERVER_NAME,
+    now: Date.now,
+    loadConfig,
+    profileFor: async (req: any) => sessionProfile(req, await loadConfig(req)),
+    serverIdFor,
+    profileKey,
+    favourites: {
+      list: (userUUID: string, key: string) => database.listChannelFavourites(userUUID, key),
+      set: (userUUID: string, key: string, channel: string, on: boolean) => database.setChannelFavourite(userUUID, key, channel, on),
+    },
+    resolveSourcesFor,
+    seriesTitle: async (req: any, id: string) => {
+      const descriptor = await decodeJellyfinId(id);
+      if (descriptor?.k !== 'series') return null;
+      const meta = await fetchMeta(req.params.userUUID, 'series', descriptor.i).catch(() => null);
+      return meta?.name || null;
+    },
+  };
+
   const outsideViewingHours = async (req: any): Promise<boolean> => {
     const config = await loadConfig(req);
     if (!config) return false;
     return !playbackAllowed(sessionProfile(req, config).viewingHours, viewingTimeZone(config));
   };
 
+  const liveDescriptor = async (itemId: string, descriptor: any): Promise<any> => {
+    const decoded = descriptor ?? (await decodeLiveId(itemId));
+    return decoded?.k === 'channel' || decoded?.k === 'program' ? decoded : null;
+  };
+
+  const livePinScope = (req: any, base: string): string => pinScope(req.params.userUUID, req.jellyfin?.profileId, base);
+
+  const playLive = async (req: any, res: any, rawId: string, descriptor: any) => {
+    const itemId = normaliseJellyfinId(rawId);
+    const allowed = await liveAllowed(req, liveTv);
+    if (!allowed) {
+      res.status(404).json({ MediaSources: [], PlaySessionId: '', ErrorCode: 'NotAllowed' });
+      return;
+    }
+    if (await outsideViewingHours(req)) {
+      res.json({ MediaSources: [], PlaySessionId: randomUUID(), ErrorCode: 'NotAllowed' });
+      return;
+    }
+    const played = await livePlayback(req, liveTv, descriptor);
+    if (!played || 'status' in played) {
+      const answer: any = played ?? { status: 404, body: { Message: 'Item not found' } };
+      res.status(answer.status).json(answer.body);
+      return;
+    }
+    const withIds = asDefault(played.sources, itemId, (source) => limitedSources.has(source));
+    livePins.remember(livePinScope(req, allowed.base), itemId, withIds);
+    const requested = await requestedSource(req.query.MediaSourceId ?? req.query.mediaSourceId ?? req.body?.MediaSourceId);
+    let sources = withIds;
+    if (requested && normaliseJellyfinId(requested) !== itemId) {
+      const picked = sourcesNamed(withIds, normaliseJellyfinId(requested));
+      if (picked.length) sources = picked;
+    }
+    if (!sources.length) {
+      res.json({ MediaSources: [], PlaySessionId: randomUUID(), ErrorCode: 'NoCompatibleStream' });
+      return;
+    }
+    res.json({ MediaSources: sources, PlaySessionId: randomUUID() });
+  };
+
+  const streamLive = async (req: any, res: any, rawId: string, descriptor: any) => {
+    const itemId = normaliseJellyfinId(rawId);
+    const allowed = /\/Download$/i.test(String(req.path)) ? null : await liveAllowed(req, liveTv);
+    if (!allowed) {
+      res.status(404).json({ Message: 'Item not found' });
+      return;
+    }
+    if (await outsideViewingHours(req)) {
+      res.status(403).json({ Message: "Outside this user's viewing hours" });
+      return;
+    }
+    const requested = await requestedSource(req.query.MediaSourceId ?? req.query.mediaSourceId);
+    const wantedId = requested ? normaliseJellyfinId(requested) : null;
+    const scope = livePinScope(req, allowed.base);
+    const pinned = livePins.recall(scope, itemId, wantedId);
+    if (pinned) {
+      res.redirect(302, pinned);
+      return;
+    }
+    const played = await livePlayback(req, liveTv, descriptor);
+    if (!played || 'status' in played) {
+      const answer: any = played ?? { status: 404, body: { Message: 'Item not found' } };
+      res.status(answer.status).json(answer.body);
+      return;
+    }
+    const sources = asDefault(played.sources, itemId, (source) => limitedSources.has(source));
+    livePins.remember(scope, itemId, sources);
+    const chosen = pickLive(sources, itemId, wantedId);
+    if (!chosen) {
+      res.status(404).json({ Message: wantedId ? 'Media source not found' : 'No playable stream' });
+      return;
+    }
+    res.redirect(302, chosen.Path);
+  };
+
+  const aboveCap = async (req: any, descriptor: any): Promise<boolean> => {
+    const config = await loadConfig(req);
+    if (!hasAgeRatingCap(config)) return false;
+    if (descriptor.k === 'movie') {
+      const meta = await fetchMeta(req.params.userUUID, 'movie', descriptor.i);
+      return Boolean(meta) && !keepsUnderProfileCap(config)({ Type: 'Movie', ...ratingFields(meta) });
+    }
+    const found = await seriesForEpisode(req.params.userUUID, config, descriptor);
+    return Boolean(found) && !keepsUnderProfileCap(config)({ Type: 'Series', ...ratingFields(found!.meta) });
+  };
+
   const playbackHandler = async (req: any, res: any) => {
     const { itemId, descriptor } = await unwrapMarker(String(req.params.itemId));
+    const live = await liveDescriptor(itemId, descriptor);
+    if (live) {
+      await playLive(req, res, itemId, live);
+      return;
+    }
 
-    if (!descriptor || (descriptor.k !== 'movie' && descriptor.k !== 'episode')) {
+    if (!descriptor || (descriptor.k !== 'movie' && descriptor.k !== 'episode') || (await aboveCap(req, descriptor))) {
       res.status(404).json({ MediaSources: [], PlaySessionId: '', ErrorCode: 'NotAllowed' });
       return;
     }
@@ -1847,8 +2328,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const requested = await requestedSource(req.query.MediaSourceId ?? req.query.mediaSourceId ?? req.body?.MediaSourceId);
     // A named version keeps the list it came from.
     const named = typeof requested === 'string' && !!requested && normaliseJellyfinId(requested) !== normaliseJellyfinId(itemId);
-    const all = await resolveMediaSources(req, descriptor, null, req.body?.Refresh === true && !named, req.body?.EnableRequiredHttpHeaders === true);
-    const withIds = await withDefaultSourceId(all, itemId);
+    const all = await resolveMediaSources(req, descriptor, null, req.body?.Refresh === true && !named, playSupportOf(req.body));
+    const withIds = await withDefaultSourceId(named ? all : await groupOrdered(req, itemId, all), itemId, req);
 
     let sources = withIds;
     if (typeof requested === 'string' && requested && normaliseJellyfinId(requested) !== normaliseJellyfinId(itemId)) {
@@ -1868,9 +2349,10 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       else forgetDuration(normaliseJellyfinId(itemId));
     }
 
+    // SkipSubtitles: the client starts without the addon's subtitles and asks for them once playing.
     await attachExternalSubtitles(req, itemId, sources, {
       profile: req.body?.DeviceProfile,
-      addonFor: sources[0].Id,
+      addonFor: req.body?.SkipSubtitles === true ? null : sources[0].Id,
     });
     res.json({ MediaSources: sources, PlaySessionId: randomUUID() });
   };
@@ -1886,20 +2368,21 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const index = parseInt(String(req.params.index), 10);
     const format = formatOf(String(req.params.format));
 
-    const sources = await withDefaultSourceId(await resolveMediaSources(req, descriptor, null, false, true), itemId);
-    const source = sources.find((s: any) => normaliseJellyfinId(s.Id) === normaliseJellyfinId(sourceId));
-    if (!source) {
-      res.status(404).end();
-      return;
-    }
-    const embedded = Array.isArray(source.MediaStreams) ? source.MediaStreams.length : 0;
+    // A player asks for every subtitle at once, so the list it was sent answers without resolving the streams again.
     const key = subtitleKey(userUUID, itemId, sourceId);
-    let tracks = recallOffered(key);
-    if (!tracks) {
+    let sent = recallOffered(key);
+    if (!sent) {
+      const sources = await withDefaultSourceId(await sameDefault(req, itemId, await resolveMediaSources(req, descriptor, null, false, FULL_SUPPORT)), itemId);
+      const source = sources.find((s: any) => normaliseJellyfinId(s.Id) === normaliseJellyfinId(sourceId));
+      if (!source) {
+        res.status(404).end();
+        return;
+      }
+      const embedded = Array.isArray(source.MediaStreams) ? source.MediaStreams.length : 0;
       await attachExternalSubtitles(req, itemId, [source], { addonFor: source.Id });
-      tracks = recallOffered(key) ?? [];
+      sent = recallOffered(key) ?? { tracks: [], start: embedded };
     }
-    const track = tracks[index - embedded];
+    const track = sent.tracks[index - sent.start];
     if (!track) {
       res.status(404).end();
       return;
@@ -1923,11 +2406,38 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     subtitleHandler
   );
 
+  router.post('/Items/:itemId/ChooseFile', async (req: any, res: any) => {
+    const files = Array.isArray(req.body?.Files) ? req.body.Files : null;
+    const { descriptor } = await unwrapMarker(String(req.params.itemId));
+    if (!files || !descriptor) {
+      res.status(404).json({ Message: 'Item not found' });
+      return;
+    }
+    if (descriptor.k !== 'episode') {
+      res.json({ Index: null });
+      return;
+    }
+    const meta = await fetchMeta(req.params.userUUID, 'series', descriptor.i).catch(() => null);
+    const video = meta ? await videoForEpisode(meta, descriptor, (await loadConfig(req)) ?? {}) : null;
+    const season = Number.isInteger(video?.season) ? video.season : descriptor.s;
+    const episode = Number.isInteger(video?.episode) ? video.episode : descriptor.e;
+    const index = episodeFileIndex(
+      files.map((file: any) => ({ name: String(file?.Name ?? ''), size: Number(file?.Size) || 0 })),
+      { season, episode, absolute: meta ? absoluteNumberOf(Array.isArray(meta.videos) ? meta.videos : [], season, episode) : null }
+    );
+    res.json({ Index: index });
+  });
+
   // Some clients never fetch the URL a MediaSource carries: they ask the server
   // for the video and expect to be sent on.
   const videoStreamHandler = async (req: any, res: any) => {
     const { itemId, descriptor } = await unwrapMarker(String(req.params.itemId));
-    if (!descriptor || (descriptor.k !== 'movie' && descriptor.k !== 'episode')) {
+    const live = await liveDescriptor(itemId, descriptor);
+    if (live) {
+      await streamLive(req, res, itemId, live);
+      return;
+    }
+    if (!descriptor || (descriptor.k !== 'movie' && descriptor.k !== 'episode') || (await aboveCap(req, descriptor))) {
       res.status(404).json({ Message: 'Item not found' });
       return;
     }
@@ -1963,7 +2473,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
     // No pin for it, so it is resolved: a client that never called PlaybackInfo
     // or has outlived the pin gets the source matched from a fresh list.
-    const sources = await withDefaultSourceId(await resolveMediaSources(req, descriptor, null), itemId);
+    const sources = await withDefaultSourceId(await sameDefault(req, itemId, await resolveMediaSources(req, descriptor, null)), itemId);
     if (!sources.length) {
       res.status(404).json({ Message: 'No playable stream' });
       return;
@@ -2078,11 +2588,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     startIndex: number,
     take: number,
     ascending = false
-  ): Promise<{ items: any[]; total: number }> => {
+  ): Promise<{ items: any[]; total: number; next: number }> => {
     const descriptor = await decodeJellyfinId(personId);
-    if (!descriptor || descriptor.k !== 'person') return { items: [], total: 0 };
+    if (!descriptor || descriptor.k !== 'person') return { items: [], total: 0, next: startIndex };
     const person = await resolvePerson(config, descriptor);
-    if (!person) return { items: [], total: 0 };
+    if (!person) return { items: [], total: 0, next: startIndex };
     const wanted = includeItemTypes ? String(includeItemTypes) : undefined;
     const newest = (await personCredits(config, person)).filter(
       (meta: any) =>
@@ -2096,7 +2606,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const cards = await titleCards(config, userUUID, page);
     const items = cards.map((card: any, i: number) => metaToBaseItem(card, page[i].type, serverId, null)).filter(keepsUnderProfileCap(config));
     await applyWatchedState(items, await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config);
-    return { items, total: listed.length };
+    // The profile's cap thins a page after it is cut, so the next one starts past what was read, not what is shown.
+    return { items, total: listed.length, next: startIndex + page.length };
   };
 
   const searchAcross = async (
@@ -2170,6 +2681,28 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.json(itemList(people, people.length, 0));
   });
 
+  // Unlike the search, a provider failure here is not reported as an unknown person.
+  router.get('/Persons/:name', async (req: any, res: any) => {
+    const config = await loadConfig(req);
+    if (!config) {
+      res.status(404).json({ Message: 'Person not found' });
+      return;
+    }
+    const looked = await lookupByName(String(req.params.name), (name) => personByName(config, name));
+    if (looked.status === 503) {
+      logger.debug(`Person lookup failed for "${req.params.name}": ${(looked.error as any)?.message || looked.error}`);
+      res.status(503).json({ Message: 'Service Unavailable' });
+      return;
+    }
+    if (looked.status === 404) {
+      res.status(404).json({ Message: 'Person not found' });
+      return;
+    }
+    const person = looked.found;
+    const id = encodeJellyfinId({ k: 'person', n: person.name, s: person.source, x: person.id });
+    res.json(personItem(id, serverIdFor(req.params.userUUID), person.name, person));
+  });
+
   const toHint = (item: any) => ({
     ItemId: item.Id,
     Id: item.Id,
@@ -2233,6 +2766,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   });
 
   router.get('/Genres', async (req: any, res: any) => {
+    const groups = await liveGroups(req, liveTv);
+    if (groups) {
+      res.json(groups);
+      return;
+    }
     const parentId = req.query.ParentId ?? req.query.parentId;
     const { catalog, genres } = await genreOptionsFor(req, parentId);
     if (!catalog) {
@@ -2280,21 +2818,27 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       }
     }
 
-    res.json({
-      Name: match ? match.genre : name,
-      Id: encodeJellyfinId({
-        k: 'genre',
-        t: match ? match.catalog.type : 'movie',
-        c: match ? match.catalog.id : '',
-        g: match ? match.genre : name,
-      }),
-      ServerId: serverId,
-      Type: 'Genre',
-      IsFolder: false,
-      ImageTags: {},
-      BackdropImageTags: [],
-      ImageBlurHashes: {},
+    const id = encodeJellyfinId({
+      k: 'genre',
+      t: match ? match.catalog.type : 'movie',
+      c: match ? match.catalog.id : '',
+      g: match ? match.genre : name,
     });
+    res.json(namedItem('Genre', match ? match.genre : name, id, serverId));
+  });
+
+  router.get('/Studios/:name', (req: any, res: any) => {
+    const name = String(req.params.name);
+    res.json(namedItem('Studio', name, encodeJellyfinId({ k: 'studio', n: name }), serverIdFor(req.params.userUUID)));
+  });
+
+  router.get('/Years/:year', (req: any, res: any) => {
+    const year = parseYear(String(req.params.year), new Date());
+    if (year === null) {
+      res.status(404).json({ Message: 'Year not found' });
+      return;
+    }
+    res.json(namedItem('Year', String(year), yearItemId(year), serverIdFor(req.params.userUUID), { ProductionYear: year }));
   });
 
   const genrePairs = async (req: any): Promise<{ genres: string[]; pairs: any[] }> => {
@@ -2311,17 +2855,85 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     return { genres, pairs };
   };
 
+  // Jellyfin lists the ratings, years and studios in view; reading a whole catalog for a menu would cost too much, so its
+  // first page stands in. It is also the page every filtered walk starts on, so a value offered here is one it will find.
+  // A client asks for the filters, years and studios together, so one read answers them all for a minute.
+  const facetReads = new LRUCache<string, Promise<ReturnType<typeof facetsOf>>>({ max: 2000, ttl: 60_000 });
+  const facetsInView = async (req: any): Promise<ReturnType<typeof facetsOf>> => {
+    const parentId = req.query.ParentId ?? req.query.parentId;
+    const config = parentId ? await loadConfig(req) : null;
+    if (!config) return facetsOf([]);
+    // Keyed on everything the catalog read itself is scoped by, so one viewer's facets never answer another's.
+    const { viewerAccountOwner, viewerOwnsWatchlist, viewerProfile, viewerReadsExtensions } = require('./viewer');
+    const key = [req.params.userUUID, config.jellyfinProfileId ?? '', viewerProfile(), viewerAccountOwner(), viewerOwnsWatchlist(), viewerReadsExtensions(), parentId].join('|');
+    const held = facetReads.get(key);
+    if (held) return held;
+    const read = readFacets(req.params.userUUID, config, String(parentId));
+    facetReads.set(key, read);
+    read.catch(() => {
+      if (facetReads.get(key) === read) facetReads.delete(key);
+    });
+    return read;
+  };
+
+  const readFacets = async (userUUID: string, config: any, parentId: string): Promise<ReturnType<typeof facetsOf>> => {
+    const none = facetsOf([]);
+    const descriptor = await decodeJellyfinId(parentId);
+    if (descriptor?.k === 'boxset') {
+      const collection = collectionById(config, descriptor.c);
+      const folder = collection ? folderById(collection, descriptor.f) : null;
+      if (!collection || !folder) return none;
+      const page = await boxSetMembers(userUUID, config, serverIdFor(userUUID), collection, folder, 0, 100);
+      return facetsOf(page.items.map((item: any) => ({
+        rating: item.OfficialRating ?? null,
+        year: item.ProductionYear ?? null,
+        studios: (Array.isArray(item.Studios) ? item.Studios : []).map((studio: any) => ({ k: 'studio' as const, n: String(studio?.Name ?? '') })).filter((studio: any) => studio.n),
+        tags: Array.isArray(item.Tags) ? item.Tags : [],
+      })));
+    }
+    if (descriptor?.k !== 'view') return none;
+    const catalog = await findCatalogByViewId(userUUID, config, descriptor.t, descriptor.c);
+    if (!catalog) return none;
+    // The page the browse itself opens on, with the genre it reads a catalog under.
+    const tags = profileTags(config);
+    const extras: Record<string, string> = {};
+    if (await needsDefaultGenre(userUUID, catalog, tags)) {
+      const genreExtra = (catalog.extra ?? []).find((e: any) => e?.name === 'genre' && e?.default);
+      if (genreExtra) extras.genre = String(genreExtra.default);
+    }
+    if (!extras.genre && requiresGenre(catalog)) return none;
+    const metas = (await fetchCatalogPage(userUUID, catalog.type, catalog.id, extras, tags)) ?? [];
+    return facetsOf(metas.map((meta: any) => ({ rating: officialRatingOf(meta), year: productionYear(meta), studios: studioDescriptorsOf(meta), tags: Array.isArray(meta.keywords) ? meta.keywords : [] })));
+  };
+
   router.get('/Items/Filters', async (req: any, res: any) => {
-    const { genres, pairs } = await genrePairs(req);
-    res.json({ Genres: genres, Tags: [], OfficialRatings: [], Years: [], GenreItems: pairs });
+    const [{ genres, pairs }, facets] = await Promise.all([genrePairs(req), facetsInView(req).catch(() => facetsOf([]))]);
+    res.json({ Genres: genres, Tags: facets.tags, OfficialRatings: facets.ratings, Years: facets.years, GenreItems: pairs });
+  });
+
+  const pagedList = (req: any, res: any, items: any[]) => {
+    const startIndex = Math.max(0, qInt(req, 'StartIndex', 0));
+    const limit = Math.max(1, qInt(req, 'Limit', items.length || 1));
+    res.json(itemList(items.slice(startIndex, startIndex + limit), items.length, startIndex));
+  };
+
+  router.get('/Years', async (req: any, res: any) => {
+    const { years } = await facetsInView(req).catch(() => facetsOf([]));
+    pagedList(req, res, yearItems(years, serverIdFor(req.params.userUUID), req.query.SortOrder ?? req.query.sortOrder));
+  });
+
+  router.get('/Studios', async (req: any, res: any) => {
+    const { studios } = await facetsInView(req).catch(() => facetsOf([]));
+    const serverId = serverIdFor(req.params.userUUID);
+    pagedList(req, res, studios.map((studio) => namedItem('Studio', studio.n, encodeJellyfinId(studio), serverId)));
   });
 
   // Unlike the legacy route, genres here are { Name, Id } pairs.
   router.get('/Items/Filters2', async (req: any, res: any) => {
-    const { pairs } = await genrePairs(req);
+    const [{ pairs }, facets] = await Promise.all([genrePairs(req), facetsInView(req).catch(() => facetsOf([]))]);
     res.json({
       Genres: pairs.map(({ Name, Id }: any) => ({ Name, Id })),
-      Tags: [],
+      Tags: facets.tags,
       AudioLanguages: [],
       SubtitleLanguages: [],
     });
@@ -2336,13 +2948,22 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   const imagesFor = async (req: any, itemId: string): Promise<any | undefined> => {
     const userUUID = req.params.userUUID;
     const scope = serverIdFor(userUUID);
-    await loadConfig(req).catch(() => null);
+    const config = (await loadConfig(req).catch(() => null)) ?? {};
 
     const known = await recallImages(scope, itemId);
     if (known) return known;
 
     const descriptor = await decodeJellyfinId(itemId);
     if (!descriptor) return undefined;
+    if (descriptor.k === 'playlist') return playlistImages(req, playlistDeps, descriptor);
+    if (descriptor.k === 'channel') {
+      if (!req.jellyfin?.authenticated) return undefined;
+      const live = await liveTvReady(liveTvGate, await loadConfig(req));
+      const placement = live ? await placementFor(liveTvGate.addon, live.base, live.reach, { type: descriptor.t, id: descriptor.i }) : null;
+      if (!placement || placement === GONE) return undefined;
+      const primary = placement.meta.logo ?? placement.meta.poster;
+      return primary ? { primary } : undefined;
+    }
     if (descriptor.k === 'movie' || descriptor.k === 'series' || descriptor.k === 'season') {
       const stremioType = descriptor.k === 'movie' ? 'movie' : 'series';
       const meta = await fetchMeta(userUUID, stremioType, descriptor.i);
@@ -2359,7 +2980,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     if (descriptor.k === 'episode') {
       const meta = await fetchMeta(userUUID, 'series', descriptor.i);
       if (!meta) return undefined;
-      const video = await videoForEpisode(meta, descriptor);
+      const video = await videoForEpisode(meta, descriptor, config);
       const built = video ? buildEpisode(meta, video, descriptor.t, encodeSeriesId(descriptor), scope) : null;
       return (await recallImages(scope, itemId))
         ?? (built?.Id && built.Id !== itemId ? await recallImages(scope, String(built.Id)) : undefined)
@@ -2402,7 +3023,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const chain: any[] = [];
 
     if (descriptor.k === 'episode') {
-      const video = await videoForEpisode(meta, descriptor);
+      const video = await videoForEpisode(meta, descriptor, (await loadConfig(req).catch(() => null)) ?? {});
       const number = (Number.isInteger(video?.season) ? video.season : null) ?? descriptor.s;
       const season = number === null || number === undefined
         ? null
@@ -2412,6 +3033,20 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
     chain.push(series);
     res.json(chain);
+  });
+
+  router.get('/Items/:itemId/Images', async (req: any, res: any) => {
+    const itemId = String(req.params.itemId);
+    const images = await imagesFor(req, itemId);
+    if (images) {
+      res.json(imageInfos(images));
+      return;
+    }
+    if (await decodeJellyfinId(itemId)) {
+      res.json([]);
+      return;
+    }
+    res.status(404).json({ Message: 'Item not found' });
   });
 
   router.get(['/Items/:itemId/Images/:imageType', '/Items/:itemId/Images/:imageType/:index'], async (req: any, res: any) => {
@@ -2435,20 +3070,24 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       res.status(404).end();
       return;
     }
-    const maxWidth = qInt(req, 'MaxWidth', 0) || qInt(req, 'FillWidth', 0) || qInt(req, 'Width', 0);
-    url = sourceSized(url, kind, maxWidth, clientListed(req, 'JELLYFIN_RASTER_LOGO_CLIENTS'));
-    const descriptor = await decodeJellyfinId(String(req.params.itemId));
+    const descriptor = await decodeLiveId(String(req.params.itemId));
     const collectionArt = descriptor?.k === 'collection' || descriptor?.k === 'boxset';
+    const liveKind = kind === 'primary' ? livePrimaryKind(descriptor) : undefined;
+    const widePrimary = collectionArt || descriptor?.k === 'episode' || (Boolean(images?.thumb) && images?.primary === images?.thumb);
+    const maxWidth = requestedWidth(req, liveKind ?? (kind === 'primary' && widePrimary ? 'wide' : kind));
+    url = sourceSized(url, liveKind ?? kind, maxWidth, clientListed(req, 'JELLYFIN_RASTER_LOGO_CLIENTS'));
 
     const relaying = relaysImages(req);
-    const cached = throughPosterCache(url, collectionArt ? 'collection' : descriptor?.k === 'episode' && kind === 'primary' ? 'thumb' : kind);
+    // Live TV art goes to the client directly: logo hosts often refuse server addresses.
+    const liveArt = descriptor?.k === 'channel' || descriptor?.k === 'program';
+    const cached = liveArt ? null : throughPosterCache(url, collectionArt ? 'collection' : liveKind ?? (descriptor?.k === 'episode' && kind === 'primary' ? 'thumb' : kind));
     if (cached) {
       const local = builtinPosterCachePath(cached);
       if (local) {
         const step = hasRenditions(url) ? null : widthStep(maxWidth);
         const unstored = step ? unstoredSource(local) : null;
         if (unstored) {
-          await sizedArtwork(req, res, unstored, step!, relaying);
+          await sizedArtwork(req, res, unstored.url, step!, relaying, unstored.allowPrivateHost);
           return;
         }
         await serveFromPosterCache(req, res, local, cached, step);
@@ -2464,7 +3103,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     }
     // An episode still is 16:9; shaping it to 2:3 blurs and enlarges it for
     // nothing. Only the sources that publish landscape posters are reshaped.
-    const poster = kind === 'primary' && !collectionArt && descriptor?.k !== 'episode';
+    const poster = kind === 'primary' && !collectionArt && !liveKind && descriptor?.k !== 'episode';
     if (poster && shapesPoster(url)) {
       await shapedPoster(req, res, url, maxWidth, relaying);
       return;
@@ -2477,12 +3116,26 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.redirect(302, url);
   });
 
+  // Width per unit of height by kind; 'wide' is a primary that may be landscape. Logos vary too much to guess.
+  const ART_ASPECT: Record<string, number> = { primary: 2 / 3, backdrop: 16 / 9, thumb: 16 / 9, wide: 16 / 9 };
+
+  /** The width a client asked for, or one worked out from the height when it sized by height alone. */
+  const requestedWidth = (req: any, shape: string): number => {
+    const width = qInt(req, 'MaxWidth', 0) || qInt(req, 'FillWidth', 0) || qInt(req, 'Width', 0);
+    const aspect = ART_ASPECT[shape];
+    if (width > 0 || !aspect) return width;
+    const height = qInt(req, 'MaxHeight', 0) || qInt(req, 'FillHeight', 0) || qInt(req, 'Height', 0);
+    return height > 0 ? Math.ceil(height * aspect) : width;
+  };
+
   const TMDB_ORIGINAL = 'https://image.tmdb.org/t/p/original/';
   const TMDB_WIDTHS: Record<string, number[]> = {
     logo: [92, 154, 185, 300, 500],
     poster: [92, 154, 185, 342, 500, 780],
     backdrop: [300, 780, 1280],
   };
+  const TMDB_BESTV2_POSTER = 'https://image.tmdb.org/t/p/w600_and_h900_bestv2/';
+  const TMDB_BESTV2_WIDTHS = [94, 130, 188, 220, 300, 440];
   const TVDB = 'https://artworks.thetvdb.com/banners/';
   const TVDB_THUMBS: [RegExp, number][] = [
     [/\/posters\//, 340],
@@ -2519,6 +3172,10 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return width ? url.replace(TMDB_ORIGINAL, `https://image.tmdb.org/t/p/w${width}/`) : url;
     }
     if (!(maxWidth > 0)) return url;
+    if (url.startsWith(TMDB_BESTV2_POSTER)) {
+      const width = TMDB_BESTV2_WIDTHS.find((w) => w >= maxWidth);
+      return width ? url.replace(TMDB_BESTV2_POSTER, `https://image.tmdb.org/t/p/w${width}_and_h${width * 1.5}_bestv2/`) : url;
+    }
     if (url.startsWith(TVDB) && !/_t\.\w+$/.test(url)) {
       const thumb = TVDB_THUMBS.find(([path]) => path.test(url));
       return thumb && maxWidth <= thumb[1] ? url.replace(/(\.\w+)$/, '_t$1') : url;
@@ -2560,21 +3217,13 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       });
       res.once('finish', resolve);
       res.once('close', resolve);
+      // Node checks res.req against the request it queued once the response finishes.
+      res.once('prefinish', () => { res.req = req; });
       req.app.handle(inner, res, () => {
         if (!res.headersSent) res.redirect(302, fallback);
         resolve();
       });
     });
-
-  const clientListed = (req: any, key: string): boolean => {
-    const names = String(require('../settingsService').getSetting(key) || '')
-      .split(',')
-      .map((name) => name.trim().toLowerCase())
-      .filter(Boolean);
-    if (!names.length) return false;
-    const seen = `${clientInfo(req).client} ${req.get('user-agent') || ''}`.toLowerCase();
-    return names.some((name) => seen.includes(name));
-  };
 
   const relaysImages = (req: any): boolean => {
     const { getSetting } = require('../settingsService');
@@ -2591,59 +3240,58 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
   let liveRelays = 0;
 
-  const relayImage = async (req: any, res: any, url: string): Promise<void> => {
+  const revalidates = (header: unknown, etag: string): boolean =>
+    String(header ?? '').split(',').map((tag) => tag.trim().replace(/^W\//, '')).some((tag) => tag === etag || tag === '*');
+
+  const relayImage = async (req: any, res: any, url: string, allowPrivateHost = false): Promise<void> => {
+    const send = (image: Artwork) => {
+      const etag = image.etag ?? `"${imageTag(url)}"`;
+      res.set('ETag', etag);
+      res.set('Cache-Control', 'public, max-age=86400');
+      if (revalidates(req.get('if-none-match'), etag)) {
+        res.status(304).end();
+        return;
+      }
+      if (req.method !== 'HEAD') return sendArtwork(res, image);
+      res.set('Content-Type', image.contentType);
+      res.set('Content-Security-Policy', IMAGE_CSP);
+      res.set('Content-Length', String(image.body.length));
+      res.end();
+    };
+    const key = `${url}|relay`;
+    const held = heldArtwork(key);
+    if (held) {
+      send(held);
+      return;
+    }
     if (liveRelays >= imageSetting('JELLYFIN_IMAGE_RELAY_CONCURRENCY', 32, 1)) {
       res.redirect(302, url);
       return;
     }
     liveRelays++;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), imageSetting('JELLYFIN_IMAGE_RELAY_TIMEOUT_MS', 15000, 1000));
-    const abandon = () => controller.abort();
-    res.once('close', abandon);
     try {
-      const { openImageStream } = require('../posterCache/upstream');
-      const { getMaxObjectBytes } = require('../posterCache/config');
-      const etag = req.get('if-none-match');
-      const upstream = await openImageStream(url, { signal: controller.signal, ...(etag ? { validators: { etag } } : {}) });
-      if (upstream.notModified) {
-        res.status(304).end();
-        return;
-      }
-      const stream = upstream.response.data;
-      const headers = upstream.response.headers;
-      if (Number(headers['content-length'] || 0) > getMaxObjectBytes()) {
-        stream.destroy();
-        res.redirect(302, url);
-        return;
-      }
-      res.set('Content-Type', upstream.contentType);
-      if (headers['etag']) res.set('ETag', headers['etag']);
-      if (headers['last-modified']) res.set('Last-Modified', headers['last-modified']);
-      res.set('Content-Security-Policy', IMAGE_CSP);
-      res.set('Cache-Control', 'public, max-age=86400');
-      if (req.method === 'HEAD') {
-        stream.destroy();
-        res.end();
-        return;
-      }
-      await pipeline(stream, res).catch(() => undefined);
+      send(await cachedArtwork(key, async () => {
+        const image = await sourceImage(url, AbortSignal.timeout(imageSetting('JELLYFIN_IMAGE_RELAY_TIMEOUT_MS', 15000, 1000)), allowPrivateHost);
+        return { ...image, etag: `"${createHash('sha1').update(image.body).digest('hex').slice(0, 20)}"` };
+      }));
     } catch (error: any) {
       logger.debug(`Image relay failed for ${url}: ${error?.message || error}`);
       if (!res.headersSent) res.redirect(302, url);
     } finally {
-      clearTimeout(timer);
-      res.off('close', abandon);
       liveRelays--;
     }
   };
 
-  const sourceImage = async (url: string): Promise<{ body: Buffer; contentType: string }> => {
+  const sourceImage = async (url: string, signal?: AbortSignal, allowPrivateHost = false): Promise<{ body: Buffer; contentType: string }> => {
     const { openImageStream } = require('../posterCache/upstream');
     const { getMaxObjectBytes } = require('../posterCache/config');
-    const upstream = await openImageStream(url);
+    const upstream = await openImageStream(url, { ...(signal ? { signal } : {}), allowPrivateHost });
     if (upstream.notModified) throw new Error('not modified');
     const limit = getMaxObjectBytes();
+    if (Number(upstream.response.headers?.['content-length'] || 0) > limit) {
+      upstream.response.data.destroy();
+      throw new Error(`larger than ${limit} bytes`);
+    }
     const chunks: Buffer[] = [];
     let bytes = 0;
     for await (const chunk of upstream.response.data) {
@@ -2657,29 +3305,32 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     return { body: Buffer.concat(chunks), contentType: upstream.contentType };
   };
 
-  const sendArtwork = (res: any, image: { body: Buffer; contentType: string }): void => {
+  const sendArtwork = (res: any, image: { body: Buffer; contentType: string }, lasting = true): void => {
     res.set('Content-Type', image.contentType);
     res.set('Content-Security-Policy', IMAGE_CSP);
-    res.set('Cache-Control', 'public, max-age=86400');
+    res.set('Cache-Control', lasting ? 'public, max-age=86400' : 'no-store');
     res.end(image.body);
   };
 
   const shapedPoster = async (req: any, res: any, url: string, maxWidth: number, relaying: boolean): Promise<void> => {
+    let source: { body: Buffer; contentType: string } | undefined;
     try {
       const image = await cachedArtwork(`${url}|${widthStep(maxWidth) ?? 0}|shaped`, async () => {
         if (imageQueueFull()) throw new ImageQueueFull();
         const { shapePoster } = require('../posterCache/shape');
-        const source = await sourceImage(url);
+        source = await sourceImage(url);
+        const { body, contentType } = source;
         return inImageSlot(async () => {
-          const shaped = await shapePoster(source.body, source.contentType);
+          const shaped = await shapePoster(body, contentType);
           const step = widthStep(maxWidth);
           return step ? shrinkToWidth(shaped.body, shaped.contentType, step) : shaped;
-        }, source.body.length);
+        }, body.length);
       });
       sendArtwork(res, image);
     } catch (error: any) {
       if (error instanceof ImageQueueFull) {
-        if (relaying) await relayImage(req, res, url);
+        if (source) sendArtwork(res, source, false);
+        else if (relaying) await relayImage(req, res, url);
         else res.redirect(302, url);
         return;
       }
@@ -2688,24 +3339,27 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     }
   };
 
-  const unstoredSource = (path: string): string | null => {
+  const unstoredSource = (path: string): { url: string; allowPrivateHost: boolean } | null => {
     const posterCache = require('../posterCache/config');
-    const match = /^\/([a-z]+)\/(https?:\/\/.+)$/i.exec(path.slice(posterCache.POSTER_CACHE_ROUTE.length));
+    const match = /^\/([a-z]+)\/(?:s\.([A-Za-z0-9_-]{22})\/)?(https?:\/\/.+)$/i.exec(path.slice(posterCache.POSTER_CACHE_ROUTE.length));
     if (!match || !posterCache.isValidImageClass(match[1]) || posterCache.isClassEnabled(match[1])) return null;
-    return match[2];
+    return { url: match[3], allowPrivateHost: require('../posterCache/proxyArt').cachedUrlVouched(match[3], match[2]) };
   };
 
-  const sizedArtwork = async (req: any, res: any, url: string, step: number, relaying: boolean): Promise<void> => {
+  const sizedArtwork = async (req: any, res: any, url: string, step: number, relaying: boolean, allowPrivateHost = false): Promise<void> => {
+    let source: { body: Buffer; contentType: string } | undefined;
     try {
       const image = await cachedArtwork(`${url}|${step}|sized`, async () => {
         if (imageQueueFull()) throw new ImageQueueFull();
-        const source = await sourceImage(url);
-        return inImageSlot(() => shrinkToWidth(source.body, source.contentType, step), source.body.length);
+        source = await sourceImage(url, undefined, allowPrivateHost);
+        const { body, contentType } = source;
+        return inImageSlot(() => shrinkToWidth(body, contentType, step), body.length);
       });
       sendArtwork(res, image);
     } catch (error: any) {
       if (!(error instanceof ImageQueueFull)) logger.debug(`Image resize failed for ${url}: ${error?.message || error}`);
-      if (relaying) await relayImage(req, res, url);
+      if (error instanceof ImageQueueFull && source) sendArtwork(res, source, false);
+      else if (relaying) await relayImage(req, res, url, allowPrivateHost);
       else res.redirect(302, url);
     }
   };
@@ -2789,7 +3443,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     }).catch(() => undefined);
   };
 
-  router.get(['/UserItems/Resume', '/Users/:userId/Items/Resume'], async (req: any, res: any) => {
+  async function resumeHandler(req: any, res: any): Promise<void> {
     const userUUID = req.params.userUUID;
     const config = await loadConfig(req);
     if (!config) {
@@ -2799,11 +3453,27 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
     const startIndex = Math.max(0, qInt(req, 'StartIndex', 0));
     const limit = Math.min(Math.max(1, qInt(req, 'Limit', 20)), 100);
+    const mediaTypes = String(req.query.MediaTypes ?? req.query.mediaTypes ?? '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+    if (mediaTypes.length && !mediaTypes.includes('video')) {
+      res.json(itemList([], 0, startIndex));
+      return;
+    }
     const watched = await watchedSnapshot(userUUID, config);
     const animeOnly = keepsAnimeOnly(config);
+    // A resumed play is a film or an episode; a show stands for its episodes.
+    const typesOf = (raw: unknown): Set<string> | null => {
+      const named = String(raw ?? '').split(',').map((t) => t.trim()).filter(Boolean);
+      return named.length ? new Set(named.map((t) => (t === 'Series' ? 'Episode' : t))) : null;
+    };
+    const included = typesOf(req.query.IncludeItemTypes ?? req.query.includeItemTypes);
+    const leftOut = typesOf(req.query.ExcludeItemTypes ?? req.query.excludeItemTypes);
     const rows = (await resumeSnapshot(userUUID, config))
       .filter((row) => row.kind === 'movie' || !watched.dropped.has(row.metaId))
-      .filter((row) => !animeOnly || isAnimeTitle(row.metaId, row.kind === 'movie' ? 'movie' : 'series'));
+      .filter((row) => !animeOnly || isAnimeTitle(row.metaId, row.kind === 'movie' ? 'movie' : 'series'))
+      .filter((row) => {
+        const type = row.kind === 'movie' ? 'Movie' : 'Episode';
+        return (!included || included.has(type)) && !leftOut?.has(type);
+      });
     if (!rows.length) {
       res.json(itemList([], 0, startIndex));
       return;
@@ -2840,12 +3510,12 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       if (!parsed) continue;
 
       // An episode the index lacks may have aired since it was read.
-      let target = await locateOneEpisode(meta, row.mediaType, encodeJellyfinId({ k: 'series', t: row.mediaType, i: String(meta.id) }), serverId, row.videoId);
+      let target = await locateOneEpisode(meta, row.mediaType, encodeJellyfinId({ k: 'series', t: row.mediaType, i: String(meta.id) }), serverId, row.videoId, config ?? {});
       if (!target) {
         const fresh = await refreshSeriesIndex(userUUID, row.metaId);
         if (fresh) {
           meta = fresh;
-          target = await locateOneEpisode(meta, row.mediaType, encodeJellyfinId({ k: 'series', t: row.mediaType, i: String(meta.id) }), serverId, row.videoId);
+          target = await locateOneEpisode(meta, row.mediaType, encodeJellyfinId({ k: 'series', t: row.mediaType, i: String(meta.id) }), serverId, row.videoId, config ?? {});
         }
       }
       if (!target) {
@@ -2863,14 +3533,17 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const shelf = distinct.filter(keepsUnderProfileCap(config));
     res.json(itemList(shelf, rows.length, startIndex));
     warmSeriesMetas(req, userUUID, shelf);
-  });
+  }
+  router.get(['/UserItems/Resume', '/Users/:userId/Items/Resume'], resumeHandler);
+
+  const showAllowed = (config: any, meta: any): boolean => keepsUnderProfileCap(config)({ Type: 'Series', ...ratingFields(meta) });
 
   const seriesMetaFor = async (req: any) => {
     const descriptor = await decodeJellyfinId(String(req.params.seriesId));
     if (!descriptor || descriptor.k !== 'series') return null;
-    await loadConfig(req);
+    const config = await loadConfig(req);
     const meta = await fetchMeta(req.params.userUUID, 'series', descriptor.i);
-    return meta ? { descriptor, meta } : null;
+    return meta && showAllowed(config, meta) ? { descriptor, meta } : null;
   };
 
   router.get('/Shows/:seriesId/Seasons', async (req: any, res: any) => {
@@ -2908,36 +3581,38 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       }
     }
 
-    const episodes = buildEpisodes(
-      found.meta,
-      found.descriptor.t,
-      String(req.params.seriesId),
-      serverIdFor(req.params.userUUID),
-      season
-    );
-    // A play queue starts at the episode being played, not the first.
+    const videos = episodeVideos(found.meta, season);
     const startItemId = req.query.StartItemId ?? req.query.startItemId;
+    const adjacentTo = req.query.AdjacentTo ?? req.query.adjacentTo;
+    const ids = startItemId || adjacentTo ? videos.map((video: any) => episodeIdOf(found.meta, video, found.descriptor.t)) : [];
+    // A play queue starts at the episode being played, not the first.
     let from = 0;
     if (startItemId) {
-      const wanted = normaliseJellyfinId(String(startItemId));
-      const at = episodes.findIndex((e: any) => e.Id === wanted);
+      const at = ids.indexOf(normaliseJellyfinId(String(startItemId)));
       if (at > 0) from = at;
     }
-    let list = episodes.slice(from);
-    const adjacentTo = req.query.AdjacentTo ?? req.query.adjacentTo;
+    let to = videos.length;
     if (adjacentTo) {
-      const at = list.findIndex((e: any) => e.Id === normaliseJellyfinId(String(adjacentTo)));
-      list = at < 0 ? [] : list.slice(Math.max(0, at - 1), at + 2);
+      const at = ids.indexOf(normaliseJellyfinId(String(adjacentTo)), from);
+      if (at < 0) to = from;
+      else [from, to] = [Math.max(from, at - 1), Math.min(to, at + 2)];
     }
+    const listed = to - from;
     const startIndex = Math.max(0, qInt(req, 'StartIndex', 0));
-    const limit = Math.max(1, qInt(req, 'Limit', list.length || 1));
-    const page = list.slice(startIndex, startIndex + limit);
+    const limit = Math.max(1, qInt(req, 'Limit', listed || 1));
+    const page = buildEpisodesOf(
+      found.meta,
+      videos.slice(Math.min(to, from + startIndex), Math.min(to, from + startIndex + limit)),
+      found.descriptor.t,
+      String(req.params.seriesId),
+      serverIdFor(req.params.userUUID)
+    );
 
     const episodesConfig = await loadConfig(req);
     if (episodesConfig) {
       await applyWatchedState(page, await watchedSnapshot(req.params.userUUID, episodesConfig), req.params.userUUID, profileKey(episodesConfig), episodesConfig);
     }
-    res.json(itemList(page, list.length, startIndex));
+    res.json(itemList(page, listed, startIndex));
   });
 
   router.get('/Shows/NextUp', async (req: any, res: any) => {
@@ -2954,8 +3629,25 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     // Built once per shelf shape; every page is cut from it.
     const q = (name: string) => String(req.query[name] ?? req.query[name.charAt(0).toLowerCase() + name.slice(1)] ?? '');
     const digest = (await watchedSnapshot(userUUID, config)).fingerprint;
-    const shelfKey = `${userUUID}:${profileKey(config)}:${sourceFor(config) ?? ''}:${q('EnableResumable')}:${q('EnableRewatching')}:${q('SeriesId') || q('ParentId')}`;
-    const memoKey = `${userUUID}:${profileKey(config)}:${digest}:${q('EnableResumable')}:${q('EnableRewatching')}:${q('SeriesId') || q('ParentId')}`;
+    const shape = nextUpShape(req.query);
+    const series = q('SeriesId') || q('ParentId');
+    const shelfKey = `${userUUID}:${profileKey(config)}:${sourceFor(config) ?? ''}:${shape}:${series}`;
+    const memoKey = nextUpKey(userUUID, config, digest, shape, series);
+
+    // A series page takes its row from the whole list when that is already built.
+    if (series) {
+      const wanted = await decodeJellyfinId(series);
+      const showId = wanted?.k === 'series' ? wanted.i : null;
+      const held = showId ? heldNextUp(nextUpKey(userUUID, config, digest, shape, '')) : undefined;
+      const own = held?.filter((item) => nextUpRowIds.get(item) === showId) ?? [];
+      if (own.length) {
+        const page = own.slice(startIndex, startIndex + limit);
+        res.json(itemList(page, own.length, startIndex));
+        warmSeriesMetas(req, userUUID, page);
+        return;
+      }
+    }
+
     let firstPending: number | null = null;
     const notePending = (at: number) => {
       if (firstPending === null || at < firstPending) firstPending = at;
@@ -2971,6 +3663,18 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
   nextUpTracer = (userUUID, config, trace) => buildNextUp({ query: {} }, userUUID, config, undefined, trace);
 
+  const nextUpFlag = (query: any, name: string, fallback: boolean): boolean => {
+    const raw = query[name] ?? query[name.charAt(0).toLowerCase() + name.slice(1)];
+    return raw === undefined ? fallback : String(raw).toLowerCase() === 'true';
+  };
+  // Keyed by what the flags mean, so an omitted flag and its default share one build.
+  const nextUpShape = (query: any): string =>
+    `${nextUpFlag(query, 'EnableResumable', true)}:${nextUpFlag(query, 'EnableRewatching', false)}`;
+  const nextUpKey = (userUUID: string, config: any, digest: string, shape: string, series: string): string =>
+    `${userUUID}:${profileKey(config)}:${digest}:${shape}:${series}`;
+  // The candidate row's show id behind each built item, which a series page matches on.
+  const nextUpRowIds = new WeakMap<object, string>();
+
   const buildNextUp = async (req: any, userUUID: string, config: any, notePending: (at: number) => void = () => {}, trace?: NextUpTrace): Promise<any[]> => {
     const t0 = Date.now();
     const lap = { snapshot: 0, resumable: 0, own: 0, meta: 0, episodes: 0, state: 0 };
@@ -2980,12 +3684,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
     // The client's recency cutoff is deliberately not applied: the tracker's own
     // view of what is in progress is the one people expect to see.
-    const flag = (name: string, fallback: boolean): boolean => {
-      const raw = req.query[name] ?? req.query[name.charAt(0).toLowerCase() + name.slice(1)];
-      return raw === undefined ? fallback : String(raw).toLowerCase() === 'true';
-    };
-    const includeResumable = flag('EnableResumable', true);
-    const includeRewatching = flag('EnableRewatching', false);
+    const includeResumable = nextUpFlag(req.query, 'EnableResumable', true);
+    const includeRewatching = nextUpFlag(req.query, 'EnableRewatching', false);
 
     let resumable: Set<string> | null = null;
     const t1 = Date.now();
@@ -2995,7 +3695,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       for (const row of await resumeSnapshot(userUUID, config)) {
         resumable.add(row.metaId);
         if (row.kind === 'episode') resumable.add(await showIdentity(row.metaId, config));
-        for (const alias of await videoIdAliases(row.videoId)) {
+        for (const alias of await videoIdAliases(row.videoId, config)) {
           const parsed = parseStremioId(alias);
           if (parsed) resumable.add(parsed.base);
         }
@@ -3006,10 +3706,17 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     // The table first; a tracker adds the shows it knows that the table does not.
     const t2 = Date.now();
     const ownRows = await ownNextUpRows(userUUID, profileKey(config));
-    const own = ownRows.filter((row) => !snapshot.dropped.has(row.metaId));
+    // A show on hold stays off the shelf, but its own page still offers its next episode.
+    const forShow = Boolean(req.query.SeriesId ?? req.query.seriesId ?? req.query.ParentId ?? req.query.parentId);
+    const leftOut = (row: NextUpRow): 'dropped' | 'on-hold' | null =>
+      snapshot.dropped.has(row.metaId) ? 'dropped' : !forShow && snapshot.onHold?.has(row.metaId) ? 'on-hold' : null;
+    const own = ownRows.filter((row) => !leftOut(row));
     lap.own = Date.now() - t2;
     if (trace) {
-      for (const row of ownRows) if (snapshot.dropped.has(row.metaId)) trace(row, 'server', { outcome: 'dropped' });
+      for (const row of ownRows) {
+        const outcome = leftOut(row);
+        if (outcome) trace(row, 'server', { outcome });
+      }
       for (const row of snapshot.nextUp) if (snapshot.dropped.has(row.metaId)) trace(row, 'tracker', { outcome: 'dropped' });
     }
     const { homedRows } = require('./episodeHome');
@@ -3091,11 +3798,12 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const identity: string[] = [];
     const availableAt: number[] = [];
     let skipped = 0;
+    const located: Array<{ meta: any; episodes: any[]; target: any; walked: any[]; locate: (episodes: any[], metaId: string, videoId?: string | null) => Promise<any | undefined> } | undefined> = [];
     await warmSeriesIndex(userUUID, rows.map((row) => row.metaId));
     await mapWithConcurrency(rows, shelfConcurrency(), async (row, index) => {
       const locate = async (episodes: any[], metaId: string, videoId = row.videoId): Promise<any | undefined> =>
         videoId
-          ? locateEpisode(episodes, videoId, row.mediaType, metaId)
+          ? locateEpisode(episodes, videoId, row.mediaType, metaId, config)
           : episodes.find(
               (episode: any) =>
                 episode.IndexNumber === row.episode &&
@@ -3141,21 +3849,25 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         return;
       }
 
-      // The table wins; walked one episode at a time since the first is nearly always it.
-      const from = episodes.indexOf(target);
-      const onward = episodes.slice(from);
-      const ts = Date.now();
-      let next: any = null;
-      for (let i = 0; i < onward.length; i++) {
-        const episode = onward[i];
-        if (i > 0 && episode.ParentIndexNumber === 0) continue;
-        await applyWatchedState([episode], snapshot, userUUID, profileKey(config));
-        if (episode.UserData?.Played !== true) {
-          next = episode;
-          break;
-        }
+      const walked = episodes.slice(episodes.indexOf(target)).filter((episode: any, i: number) => i === 0 || episode.ParentIndexNumber !== 0);
+      located[index] = { meta, episodes, target, walked, locate };
+    });
+
+    // The table wins, so every show's first few episodes are read together; the first is nearly always it.
+    const ts = Date.now();
+    await applyWatchedState(located.flatMap((show) => show?.walked.slice(0, NEXT_UP_LOOKAHEAD) ?? []), snapshot, userUUID, profileKey(config));
+    lap.state += Date.now() - ts;
+
+    await mapWithConcurrency(rows, shelfConcurrency(), async (row, index) => {
+      const show = located[index];
+      if (!show) return;
+      const { meta, episodes, target, walked, locate } = show;
+      let next: any = walked.slice(0, NEXT_UP_LOOKAHEAD).find((episode: any) => episode.UserData?.Played !== true) ?? null;
+      for (let at = NEXT_UP_LOOKAHEAD; at < walked.length && !next; at += NEXT_UP_LOOKAHEAD) {
+        const ahead = walked.slice(at, at + NEXT_UP_LOOKAHEAD);
+        await applyWatchedState(ahead, snapshot, userUUID, profileKey(config));
+        next = ahead.find((episode: any) => episode.UserData?.Played !== true) ?? null;
       }
-      lap.state += Date.now() - ts;
       const nowMs = Date.now();
       const borrowed = row.airsAt ? undefined : trackerTimes.get(row.metaId);
       const borrowedFits = Boolean(borrowed && next) && (
@@ -3167,12 +3879,32 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         : borrowedFits
           ? borrowed!.airsAt ?? Math.min(Date.parse(next.PremiereDate || '') || nowMs, nowMs)
           : Date.parse(next?.PremiereDate || '');
-      const traced = async (step: Omit<NextUpStep, 'meta' | 'watched' | 'total'>) => {
+      const traced = async (step: Omit<NextUpStep, 'meta' | 'watched' | 'total' | 'left' | 'leftMs' | 'newAt'>) => {
         if (!trace) return;
         const regular = episodes.filter((episode: any) => episode.ParentIndexNumber !== 0);
         await applyWatchedState(regular, snapshot, userUUID, profileKey(config));
         const aired = regular.filter((episode: any) => !(Date.parse(episode.PremiereDate || '') > nowMs));
-        trace(row, sources.get(row) ?? 'server', { ...step, meta, watched: aired.filter((episode: any) => episode.UserData?.Played === true).length, total: aired.length });
+        const position = new Map(episodes.map((episode: any, i: number) => [episode, i]));
+        const from = step.outcome === 'shown' && next ? position.get(next) ?? Infinity : Infinity;
+        // An undated episode after one that airs later has not aired either.
+        const firstLater = regular.find((episode: any) => Date.parse(episode.PremiereDate || '') > nowMs);
+        const until = firstLater ? position.get(firstLater) ?? Infinity : Infinity;
+        const ahead = aired.filter((episode: any) => {
+          const at = position.get(episode) ?? -1;
+          return at >= from && at < until && episode.UserData?.Played !== true;
+        });
+        const runtimes = regular.map((episode: any) => Number(episode.RunTimeTicks) / 10_000).filter((ms: number) => ms > 0).sort((a: number, b: number) => a - b);
+        const usual = runtimes.length ? runtimes[Math.floor(runtimes.length / 2)] : 0;
+        const upcoming = regular.map((episode: any) => Date.parse(episode.PremiereDate || '')).filter((at: number) => at > nowMs);
+        trace(row, sources.get(row) ?? 'server', {
+          ...step,
+          meta,
+          watched: aired.filter((episode: any) => episode.UserData?.Played === true).length,
+          total: aired.length,
+          left: ahead.length,
+          leftMs: usual ? Math.round(ahead.reduce((sum: number, episode: any) => sum + (Number(episode.RunTimeTicks) / 10_000 || usual), 0)) : null,
+          newAt: upcoming.length ? Math.min(...upcoming) : null,
+        });
       };
       if (!next) {
         skipped += 1;
@@ -3218,8 +3950,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         return false;
       })
       .sort((a, b) => availableAt[b.index] - availableAt[a.index] || rankOf(a.row) - rankOf(b.row))
-      .map(({ item }) => item);
-    logger.info(`Next Up built for ${userUUID}: ${found.length} of ${rows.length} candidates (${own.length} own, ${snapshot.nextUp.length} tracker), ${skipped} skipped, in ${Date.now() - t0}ms (snapshot ${lap.snapshot}, resumable ${lap.resumable}, own rows ${lap.own}, meta ${lap.meta}, episodes ${lap.episodes}, state ${lap.state}, summed over ${shelfConcurrency()} lanes)`);
+      .map(({ item, row }) => {
+        nextUpRowIds.set(item, row.metaId);
+        return item;
+      });
+    logger.info(`Next Up built for ${userUUID}: ${found.length} of ${rows.length} candidates (${own.length} own, ${snapshot.nextUp.length} tracker), ${skipped} skipped, in ${Date.now() - t0}ms (snapshot ${lap.snapshot}, resumable ${lap.resumable}, own rows ${lap.own}, meta ${lap.meta}, episodes ${lap.episodes}, summed over ${shelfConcurrency()} lanes; state ${lap.state} batched)`);
     return found;
   };
 
@@ -3236,7 +3971,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     }
 
     const digest = (await watchedSnapshot(userUUID, config)).fingerprint;
-    const memoKey = `${userUUID}:${profileKey(config)}:upcoming:${upcomingMode(config)}:${digest}`;
+    const memoKey = `${userUUID}:${profileKey(config)}:upcoming:${upcomingMode(config)}${datesFilmsByHomeRelease(config) ? ':home' : ''}:${digest}`;
     const holdMs = upcomingHoldMs();
     const ordered = await memoNextUp(userUUID, memoKey, () => buildUpcoming(userUUID, config), (items) =>
       items
@@ -3266,7 +4001,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     ]);
     const shows = new Map<string, string>();
     for (const row of [...caughtUp, ...following]) {
-      if (!shows.has(row.metaId)) shows.set(row.metaId, row.mediaType);
+      if (!shows.has(row.metaId) && !snapshot.dropped.has(row.metaId)) shows.set(row.metaId, row.mediaType);
     }
     const watchlisted = listed.entries
       .filter((entry: any) => entryItemType(entry) === 'Series' && !snapshot.dropped.has(entry.metaId))
@@ -3295,7 +4030,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const spelled = await Promise.all(episodes.map(async (episode) => {
       const descriptor = await decodeJellyfinId(String(episode.Id));
       const videoId = descriptor ? stremioIdFor(descriptor) : null;
-      return { episode, anime: descriptor?.k === 'episode' && descriptor.t === 'anime', spellings: videoId ? [videoId, ...(await videoIdAliases(videoId))] : [String(episode.Id)] };
+      return { episode, anime: descriptor?.k === 'episode' && descriptor.t === 'anime', spellings: videoId ? [videoId, ...(await videoIdAliases(videoId, config))] : [String(episode.Id)] };
     }));
     const kept: typeof spelled = [];
     for (const entry of spelled) {
@@ -3306,7 +4041,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     return kept.map((entry) => entry.episode);
   };
 
-  const sequelPremieres = async (userUUID: string, rows: UpcomingRow[], keep: (at: number) => boolean, seen: Set<string>): Promise<any[]> => {
+  const sequelPremieres = async (userUUID: string, rows: UpcomingRow[], keep: (at: number) => boolean, seen: Set<string>, config: any = {}): Promise<any[]> => {
     const serverId = serverIdFor(userUUID);
     const out: any[] = [];
     await mapWithConcurrency(rows.filter((row) => row.airsAt && keep(row.airsAt)), shelfConcurrency(), async (row) => {
@@ -3318,7 +4053,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       const premiere = new Date(row.airsAt as number).toISOString();
       const seriesId = encodeJellyfinId({ k: 'series', t: row.mediaType, i: String(meta.id) });
       const episode = (row.videoId
-        ? await locateOneEpisode(meta, row.mediaType, seriesId, serverId, row.videoId)
+        ? await locateOneEpisode(meta, row.mediaType, seriesId, serverId, row.videoId, config)
         : buildEpisodes(meta, row.mediaType, seriesId, serverId, null).find((e: any) => e.IndexNumber === row.episode))
         ?? episodeFromDate(meta, row, premiere, seriesId, serverId);
       episode.PremiereDate = premiere;
@@ -3357,15 +4092,36 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     return items.filter(keepsUnderProfileCap(config));
   };
 
+  const datesFilmsByHomeRelease = (config: any): boolean => config?.jellyfinFilmDates === 'home';
+
+  /**
+   * When a film counts as out: its release date, or with home release dating, the first digital,
+   * physical or TV release anywhere. NaN leaves it out, as a film with no home release yet is.
+   */
+  const filmOutAt = async (userUUID: string, meta: any, released: number, byHome: boolean): Promise<number> => {
+    if (!byHome) return released;
+    const { homeReleaseAt } = require('../../utils/releaseAvailability');
+    let home: number | null | undefined = homeReleaseAt(meta);
+    if (home === undefined && !(released < Date.now() - HOME_RELEASE_LOOKBACK_MS)) {
+      home = homeReleaseAt(await fetchMeta(userUUID, 'movie', String(meta.id)).catch(() => null));
+    }
+    if (home === undefined) return released;
+    return home ?? NaN;
+  };
+
   /** Watchlisted films, from every watchlist, whose release date passes `keep`. */
   const watchlistFilms = async (userUUID: string, config: any, keep: (at: number) => boolean, seen: Set<string> = new Set()): Promise<any[]> => {
     const serverId = serverIdFor(userUUID);
     const filmLimit = envInt('JELLYFIN_UPCOMING_WATCHLIST_LIMIT', 100, 1);
+    const byHome = datesFilmsByHomeRelease(config);
     const films: any[] = [];
-    const addFilm = (meta: any, type: string) => {
+    const addFilm = async (meta: any, type: string) => {
       const item = metaToBaseItem(meta, type, serverId, null);
-      if (item.Type !== 'Movie' || !keep(Date.parse(item?.PremiereDate || '')) || seen.has(item.Id)) return;
+      if (item.Type !== 'Movie' || seen.has(item.Id)) return;
+      const at = await filmOutAt(userUUID, meta, Date.parse(item?.PremiereDate || ''), byHome);
+      if (!keep(at) || seen.has(item.Id)) return;
       if (keepsAnimeOnly(config) && !isAnimeTitle(String(meta.id), 'movie')) return;
+      if (byHome) item.PremiereDate = new Date(at).toISOString();
       seen.add(item.Id);
       films.push(item);
     };
@@ -3375,17 +4131,15 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     await mapWithConcurrency(watchlists, 2, async (catalog: any) => {
       const window = await fetchWindow(userUUID, catalog, 0, filmLimit, {}, undefined, profileTags(config))
         .catch(() => ({ items: [] as any[], hasMore: false }));
-      for (const meta of window.items) {
-        if (catalog.type !== 'all') addFilm(meta, catalog.type);
-        else if (meta?.type === 'movie') addFilm(meta, 'movie');
-      }
+      const listedFilms = catalog.type === 'all' ? window.items.filter((meta: any) => meta?.type === 'movie') : window.items;
+      await mapWithConcurrency(listedFilms, shelfConcurrency(), (meta: any) => addFilm(meta, catalog.type === 'all' ? 'movie' : catalog.type));
     });
     const listed = (await watchlistEntries(userUUID, config, filmLimit).catch(() => ({ entries: [] as any[] }))).entries
       .filter((entry: any) => entryItemType(entry) === 'Movie')
       .slice(0, filmLimit);
     await mapWithConcurrency(listed, shelfConcurrency(), async (entry: any) => {
       const meta = await fetchMeta(userUUID, 'movie', entry.metaId).catch(() => null);
-      if (meta) addFilm(meta, 'movie');
+      if (meta) await addFilm(meta, 'movie');
     });
     return films;
   };
@@ -3398,7 +4152,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     let whole: Promise<any[]> | null = null;
     const span = () => (whole ??= buildCalendar(userUUID, config, starts[0], starts[starts.length - 1] + blockMs - 1, withFilms));
     const blocks = await Promise.all(starts.map((start) => {
-      const memoKey = `${userUUID}:${profileKey(config)}:calendar:${start}:${blockMs}:${digest}${withFilms ? ':films' : ''}`;
+      const memoKey = `${userUUID}:${profileKey(config)}:calendar:${start}:${blockMs}:${digest}${withFilms ? (datesFilmsByHomeRelease(config) ? ':films-home' : ':films') : ''}`;
       const inBlock = (item: any) => {
         const at = Date.parse(item?.PremiereDate || '');
         return at >= start && at < start + blockMs;
@@ -3412,6 +4166,46 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     });
   };
   calendarReader = heldCalendar;
+
+  searchReader = {
+    catalogs: async (userUUID: string, config: any) =>
+      // A collection opens as a set of films, which the dashboard's title page does not show.
+      getSearchableCatalogs(await getCatalogs(userUUID, config)).filter((catalog: any) => !isBoxSetCatalog(catalog)).map((catalog: any) => ({ id: String(catalog.id), type: String(catalog.type), name: String(catalog.name ?? catalog.id) })),
+    run: async (userUUID: string, config: any, catalog: { id: string; type: string }, term: string) =>
+      (await fetchCatalogPage(userUUID, catalog.type, catalog.id, { search: term, light: '1' }, profileTags(config))) ?? [],
+  };
+
+  titleReader = async (userUUID: string, config: any, itemId: string) => {
+    const descriptor = await decodeJellyfinId(itemId);
+    if (!descriptor || (descriptor.k !== 'movie' && descriptor.k !== 'series')) return null;
+    const meta = await fetchMeta(userUUID, descriptor.k, descriptor.i);
+    if (!meta) return null;
+    const serverId = serverIdFor(userUUID);
+    const item = metaToBaseItem(meta, descriptor.t, serverId, null);
+    if (item.Type === 'BoxSet') return null;
+    item.Id = normaliseJellyfinId(itemId);
+    const episodes = descriptor.k === 'series' ? buildEpisodes(meta, descriptor.t, item.Id, serverId, null) : [];
+    const seasons = descriptor.k === 'series' ? buildSeasons(meta, descriptor.t, item.Id, serverId) : [];
+    const profile = profileKey(config);
+    await applyWatchedState([item, ...episodes], await watchedSnapshot(userUUID, config), userUUID, profile, config);
+    await applyRatings([item, ...episodes], userUUID, profile);
+    const { applyWatchlistState } = require('./watchlist');
+    await applyWatchlistState([item], userUUID, config, new Map([[item.Id, descriptor]]));
+    return { meta, item, episodes, seasons };
+  };
+
+  personReader = {
+    detail: async (userUUID: string, config: any, personId: string) => {
+      const descriptor = await decodeJellyfinId(personId);
+      if (!descriptor || descriptor.k !== 'person') return null;
+      const person = await resolvePerson(config, descriptor);
+      if (!person) return null;
+      const credits = await personCredits(config, person);
+      return { item: personItem(personId, serverIdFor(userUUID), descriptor.n, person), credits };
+    },
+    titles: (userUUID: string, config: any, personId: string, types: string | undefined, roles: string[], start: number, take: number, ascending: boolean) =>
+      personItems(userUUID, config, serverIdFor(userUUID), personId, types, roles, start, take, ascending),
+  };
 
   const buildCalendar = async (userUUID: string, config: any, from: number, to: number, withFilms = false): Promise<any[]> => {
     const serverId = serverIdFor(userUUID);
@@ -3441,7 +4235,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         .filter((episode: any) => episode.ParentIndexNumber !== 0);
       for (const row of timed.get(metaId) || []) {
         const episode = row.videoId
-          ? await locateEpisode(episodes, row.videoId, mediaType, String(meta.id))
+          ? await locateEpisode(episodes, row.videoId, mediaType, String(meta.id), config)
           : episodes.find((e: any) => e.IndexNumber === row.episode && (row.season === null || e.ParentIndexNumber === row.season));
         if (episode) episode.PremiereDate = new Date(row.airsAt).toISOString();
       }
@@ -3452,7 +4246,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         dated.push(episode);
       }
     });
-    for (const episode of await sequelPremieres(userUUID, sequels, (at) => at >= from && at <= to, seenShows)) {
+    for (const episode of await sequelPremieres(userUUID, sequels, (at) => at >= from && at <= to, seenShows, config)) {
       if (seenEpisodes.has(episode.Id)) continue;
       seenEpisodes.add(episode.Id);
       dated.push(episode);
@@ -3496,7 +4290,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         };
         const items = await memoNextUp(
           userUUID,
-          `${userUUID}:${profile}:${snapshot.fingerprint}:::`,
+          nextUpKey(userUUID, config, snapshot.fingerprint, nextUpShape({}), ''),
           () => buildNextUp({ query: {} }, userUUID, config, notePending),
           () => firstPending
         );
@@ -3531,7 +4325,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       const row = named.get(metaId);
       if (row) {
         const episode = row.videoId
-          ? await locateEpisode(episodes, row.videoId, mediaType, String(meta.id))
+          ? await locateEpisode(episodes, row.videoId, mediaType, String(meta.id), config)
           : episodes.find((e: any) => e.IndexNumber === row.episode && (row.season === null || e.ParentIndexNumber === row.season));
         if (row.airsAt && within(row.airsAt)) {
           if (episode) {
@@ -3559,7 +4353,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       const timedRow = timed.get(metaId);
       if (timedRow) {
         const named = timedRow.videoId
-          ? await locateEpisode(episodes, timedRow.videoId, mediaType, String(meta.id))
+          ? await locateEpisode(episodes, timedRow.videoId, mediaType, String(meta.id), config)
           : episodes.find((e: any) => e.IndexNumber === timedRow.episode && (timedRow.season === null || e.ParentIndexNumber === timedRow.season));
         if (named) named.PremiereDate = new Date(timedRow.airsAt as number).toISOString();
         if (named && within(timedRow.airsAt as number)) next = named;
@@ -3619,7 +4413,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       premieres.push(next);
     });
 
-    premieres.push(...(await sequelPremieres(userUUID, sequels, within, seen)));
+    premieres.push(...(await sequelPremieres(userUUID, sequels, within, seen, config)));
     const films = await watchlistFilms(userUUID, config, within, seen);
 
     return [...(await onePerEpisode(premieres, config)), ...films]
@@ -3648,21 +4442,30 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const capped = hasAgeRatingCap(config);
     const picked = capped ? rows : rows.slice(0, limit);
     const cards = await titleCards(config, userUUID, picked);
-    const items = cards.map((card: any, i: number) => metaToBaseItem(card, picked[i].type, serverId, null))
+    const items = cards.flatMap((card: any, i: number) => (card ? [metaToBaseItem(card, picked[i].type, serverId, null)] : []))
       .filter(keepsUnderProfileCap(config))
       .slice(0, limit);
     await applyWatchedState(items, await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config);
     res.json(itemList(items, items.length, 0));
   });
 
-  // Skip markers, from the sources the user turned on, in their order.
-  const episodeRuntimeMs = (meta: any, descriptor: any): number | null => {
-    const video = descriptor.k === 'episode'
-      ? (meta.videos || []).find((v: any) => v?.season === descriptor.s && v?.episode === descriptor.e)
-      : null;
-    const ticks = runtimeTicksFrom(video?.runtime ? video : meta);
-    return ticks ? Math.round(ticks / 10000) : null;
-  };
+  router.get('/AudioFingerprints/:itemId', async (req: any, res: any) => {
+    const config = await loadConfig(req);
+    const items = config ? await listSeasonFingerprints(req.params.itemId, req.query.Kind ?? req.query.kind, config) : null;
+    if (!items) {
+      res.status(400).json({ Message: 'An episode and a kind of intro or credits expected' });
+      return;
+    }
+    res.json({ Items: items });
+  });
+  router.post('/AudioFingerprints/:itemId', async (req: any, res: any) => {
+    const config = await loadConfig(req);
+    if (!config || !(await saveSeasonFingerprint(req.params.itemId, req.body, config, String(req.params.userUUID)))) {
+      res.status(400).json({ Message: 'An episode, a kind, StartMs and Points expected' });
+      return;
+    }
+    res.status(204).end();
+  });
 
   router.get('/MediaSegments/:itemId', async (req: any, res: any) => {
     const userUUID = req.params.userUUID;
@@ -3674,25 +4477,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return;
     }
 
-    const meta = await fetchMeta(userUUID, descriptor.k === 'movie' ? 'movie' : 'series', descriptor.i);
-    if (!meta) {
-      res.json(itemList([], 0, 0));
-      return;
-    }
-
     const wanted = String(req.query.includeSegmentTypes ?? req.query.IncludeSegmentTypes ?? '')
       .split(',')
       .map((t) => t.trim())
       .filter(Boolean);
-    const segments = await segmentsFor(config, {
-      imdbId: meta._imdbId || meta.imdb_id || null,
-      tmdbId: meta._tmdbId || null,
-      kind: descriptor.k,
-      season: descriptor.k === 'episode' ? descriptor.s ?? null : null,
-      episode: descriptor.k === 'episode' ? descriptor.e ?? null : null,
-      ...(descriptor.k === 'episode' ? await malEpisodeFor(stremioIdFor(descriptor)) : null),
-      runtimeMs: (await recallDuration(itemId)) ?? episodeRuntimeMs(meta, descriptor),
-    });
+    const segments = await itemSegments(userUUID, config, descriptor, itemId);
 
     const items = segments
       .filter((segment) => !wanted.length || wanted.includes(segment.type))
@@ -3730,21 +4519,64 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     });
   });
 
+  /** Items by id as a listing shows them, in the order asked; one that does not build is left out. */
+  async function itemsForIds(req: any, ids: string[], lookup: boolean, concurrency: number): Promise<any[]> {
+    const built = await mapWithConcurrency(ids, concurrency, async (id: string) => {
+      const captured: any[] = [];
+      // query and params are prototype getters, so a spread would lose them.
+      const forged = Object.create(req, {
+        params: { value: { ...req.params, itemId: id, listed: true, lookup, skipWatched: true }, enumerable: true },
+        query: { value: req.query, enumerable: true },
+      });
+      await singleItemHandler(
+        forged,
+        { json: (body: any) => captured.push(body), status: () => ({ json: () => undefined, end: () => undefined }) }
+      );
+      return captured[0]?.Id ? captured[0] : null;
+    });
+    const items = built.filter(Boolean);
+    // Watched state goes on the whole list at once; a season has its own, read with its show's episodes.
+    const unstated = items.filter((item: any) => item.Type !== 'Season');
+    const config = unstated.length ? await loadConfig(req).catch(() => null) : null;
+    if (config) await applyWatchedState(unstated, await watchedSnapshot(req.params.userUUID, config), req.params.userUUID, profileKey(config), config);
+    return items;
+  }
+
+  const playlistDeps: PlaylistRouteDeps = {
+    buildItems: (req, ids) => itemsForIds(req, ids, false, playlistConcurrency()),
+  };
+  itemsReader = playlistDeps.buildItems;
+
   async function singleItemHandler(req: any, res: any): Promise<void> {
     if (!req.params.listed) noteWantsPeople(true);
     const userUUID = req.params.userUUID;
-    const descriptor = await decodeJellyfinId(req.params.itemId);
-    if (!descriptor) {
+    const decoded: any = await decodeLiveId(req.params.itemId);
+    if (!decoded) {
       res.status(404).json({ Message: 'Item not found' });
       return;
     }
 
-    if (descriptor.k === 'marker') {
+    if (decoded.k === 'marker') {
       const forged = Object.create(req, {
-        params: { value: { ...req.params, itemId: descriptor.i, forceSources: true }, enumerable: true },
+        params: { value: { ...req.params, itemId: decoded.i, forceSources: true }, enumerable: true },
         query: { value: req.query, enumerable: true },
       });
       await singleItemHandler(forged, res);
+      return;
+    }
+
+    const live = await liveItem(req, liveTv, decoded);
+    if (live) {
+      if (live.status === 200) res.json(live.body);
+      else res.status(live.status).json(live.body);
+      return;
+    }
+    const descriptor: Descriptor = decoded;
+
+    if (descriptor.k === 'playlist' || descriptor.k === 'playlists') {
+      const item = await playlistAsItem(req, playlistDeps, descriptor);
+      if (item) res.json(item);
+      else res.status(404).json({ Message: 'Item not found' });
       return;
     }
 
@@ -3755,9 +4587,14 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return;
     }
 
+    if (descriptor.k === 'studio') {
+      res.json(namedItem('Studio', descriptor.n, String(req.params.itemId), serverIdFor(userUUID)));
+      return;
+    }
+
     if (descriptor.k === 'episode') {
       const found = await seriesForEpisode(userUUID, await loadConfig(req), descriptor);
-      if (!found) {
+      if (!found || !showAllowed(await loadConfig(req), found.meta)) {
         res.status(404).json({ Message: 'Item not found' });
         return;
       }
@@ -3765,7 +4602,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       // Numbering can differ between the series meta and the one an episode's
       // own id resolves to, so the guid is matched rather than the index.
       const wanted = normaliseJellyfinId(String(req.params.itemId));
-      const episode = await episodeItemFor(meta, descriptor, seriesId, serverIdFor(userUUID), wanted);
+      const episode = await episodeItemFor(meta, descriptor, seriesId, serverIdFor(userUUID), wanted, (await loadConfig(req)) ?? {});
       if (!episode) {
         res.status(404).json({ Message: 'Item not found' });
         return;
@@ -3774,7 +4611,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       await attachSourcesInTime(req, episode, descriptor, String(req.params.itemId));
 
       const episodeConfig = await loadConfig(req);
-      if (episodeConfig) {
+      if (episodeConfig && !req.params.skipWatched) {
         await applyWatchedState([episode], await watchedSnapshot(userUUID, episodeConfig), userUUID, profileKey(episodeConfig), episodeConfig);
       }
 
@@ -3786,7 +4623,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     // waiting on a page it will never get.
     if (descriptor.k === 'season') {
       const meta = await fetchMeta(userUUID, 'series', descriptor.i);
-      if (!meta) {
+      if (!meta || !showAllowed(await loadConfig(req), meta)) {
         res.status(404).json({ Message: 'Item not found' });
         return;
       }
@@ -3821,6 +4658,10 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         return;
       }
       const item = metaToBaseItem(meta, descriptor.t, serverIdFor(userUUID), null);
+      if (!keepsUnderProfileCap(await loadConfig(req))(item)) {
+        res.status(404).json({ Message: 'Item not found' });
+        return;
+      }
 
       // A meta can resolve to another id than the one it was opened by; the client keys on the one it asked for.
       const requestedId = normaliseJellyfinId(String(req.params.itemId));
@@ -3847,7 +4688,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       }
 
       const itemConfig = await loadConfig(req);
-      if (itemConfig) {
+      if (itemConfig && !req.params.skipWatched) {
         await applyWatchedState([item], await watchedSnapshot(userUUID, itemConfig), userUUID, profileKey(itemConfig), itemConfig);
       }
 
@@ -3885,24 +4726,168 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
     res.status(404).json({ Message: 'Item not found' });
   }
+  // Ahead of the stubs, which answer /Playlists with an empty list.
+  registerPlaylistRoutes(router, playlistDeps);
+  router.get(['/Items/Root', '/Users/:userId/Items/Root'], (req: any, res: any) => {
+    res.json(rootFolder(rootFolderId(req.params.userUUID), serverIdFor(req.params.userUUID)));
+  });
+  registerSyncPlay(router, syncPlay);
+  startSweep(syncPlay);
+  registerLiveTv(router, liveTv);
   // Ahead of the item route, which would take /Items/Suggestions for an item id.
   registerStubs(router);
   router.get(['/Items/:itemId', '/Users/:userId/Items/:itemId'], singleItemHandler);
 
-  router.get('/Sessions', async (req: any, res: any) => {
+  const param = (source: any, name: string): any => {
+    if (!source || typeof source !== 'object') return undefined;
+    const key = Object.keys(source).find((k) => k.toLowerCase() === name.toLowerCase());
+    return key === undefined ? undefined : source[key];
+  };
+  const list = (value: unknown): string[] =>
+    (Array.isArray(value) ? value : String(value ?? '').split(',')).map((v) => String(v).trim()).filter(Boolean);
+  const ticks = (value: unknown): number | undefined => {
+    const n = Number(value);
+    return value !== undefined && value !== '' && Number.isFinite(n) ? n : undefined;
+  };
+
+  const controlledScopes = async (req: any, userUUID: string): Promise<Array<{ key: string; profile: Profile; config: any }>> => {
+    const stored = await database.getUserConfig(userUUID);
+    const config = await loadConfig(req);
+    const own = { key: profileKey(config), profile: sessionProfile(req, stored), config };
+    if (req.jellyfin?.profileId || !stored) return [own];
+    const scopes = [own];
+    const keys = new Set([own.key]);
+    for (const entry of listProfiles(stored, userUUID)) {
+      if (!entry.id) continue;
+      const scoped = scopeConfigToProfile({ ...stored }, userUUID, entry.id);
+      scoped.userUUID = userUUID;
+      const key = profileKey(scoped);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      scopes.push({ key, profile: profileById(stored, userUUID, entry.id), config: scoped });
+    }
+    return scopes;
+  };
+
+  const channelFor = (req: any): ChannelLookup => async (descriptor) => {
+    const answer = await liveItem(req, liveTv, descriptor);
+    return answer?.status === 200 ? answer.body : null;
+  };
+
+  const sessionsFor = async (req: any): Promise<any[]> => {
     const userUUID = req.params.userUUID;
     const serverId = serverIdFor(userUUID);
-    const config = await database.getUserConfig(userUUID);
-    const profile = sessionProfile(req, config);
-    const scoped = await loadConfig(req);
-    const sessions = [sessionInfo(profile.userId, serverId, profile.name, clientInfo(req))];
-    if (scoped) await withNowPlaying(userUUID, scoped, serverId, sessions);
-    res.json(sessions);
+    const own = clientInfo(req);
+    const scopes = await controlledScopes(req, userUUID);
+    const channel = channelFor(req);
+    const sessions: any[] = [];
+    let ownListed = false;
+    for (const [index, scope] of scopes.entries()) {
+      const devices = await liveDevices(userUUID, scope.key);
+      if (index === 0) ownListed = devices.some((device) => device.deviceId === own.deviceId);
+      const listed = devices.map((device) => sessionInfo(scope.profile.userId, serverId, scope.profile.name, device, device));
+      if (scope.config) await withNowPlaying(userUUID, scope.config, serverId, listed, channel);
+      sessions.push(...listed);
+    }
+    if (!param(req.query, 'ControllableByUserId') && !ownListed) {
+      const mine = [sessionInfo(scopes[0].profile.userId, serverId, scopes[0].profile.name, own)];
+      if (scopes[0].config) await withNowPlaying(userUUID, scopes[0].config, serverId, mine, channel);
+      sessions.unshift(...mine);
+    }
+    const deviceId = param(req.query, 'DeviceId');
+    return deviceId ? sessions.filter((session) => session.DeviceId === String(deviceId)) : sessions;
+  };
+
+  router.get('/Sessions', async (req: any, res: any) => {
+    res.json(await sessionsFor(req));
   });
 
-  router.post(['/Sessions/Capabilities', '/Sessions/Capabilities/Full'], (_req: any, res: any) => {
+  // The same list, for a client that follows it over its socket.
+  provideSessions((userUUID, profileId, headers) =>
+    sessionsFor({ params: { userUUID }, jellyfin: { userUUID, profileId }, query: {}, headers, get: (name: string) => headers[name.toLowerCase()] })
+  );
+
+  router.post(['/Sessions/Capabilities', '/Sessions/Capabilities/Full'], async (req: any, res: any) => {
     res.status(204).end();
+    const own = clientInfo(req);
+    if (own.deviceId === 'unknown') return;
+    const source = req.body && typeof req.body === 'object' && Object.keys(req.body).length ? req.body : req.query;
+    try {
+      await saveCapabilities(req.params.userUUID, profileKey(await loadConfig(req)), own.deviceId, {
+        client: own.client,
+        device: own.device,
+        version: own.version,
+        playableMediaTypes: param(source, 'PlayableMediaTypes') === undefined ? undefined : list(param(source, 'PlayableMediaTypes')),
+        supportedCommands: list(param(source, 'SupportedCommands')),
+        supportsMediaControl: param(source, 'SupportsMediaControl') === undefined ? undefined : String(param(source, 'SupportsMediaControl')).toLowerCase() === 'true',
+      });
+    } catch (error: any) {
+      logger.debug(`Capabilities save failed: ${error?.message || error}`);
+    }
   });
+
+  const toSession = async (req: any, res: any, MessageType: string, data: (controllingUserId: string) => any) => {
+    const userUUID = req.params.userUUID;
+    const scopes = await controlledScopes(req, userUUID);
+    const controller = scopes[0].profile.userId;
+    for (const scope of scopes) {
+      const device = (await liveDevices(userUUID, scope.key)).find((d) => `${scope.profile.userId}-${d.deviceId}` === req.params.sessionId);
+      if (device && (await sendToDevice(userUUID, scope.key, device.deviceId, MessageType, data(controller)))) {
+        res.status(204).end();
+        return;
+      }
+    }
+    res.status(404).json({ error: 'No such session' });
+  };
+
+  router.post('/Sessions/:sessionId/Playing', (req: any, res: any) =>
+    toSession(req, res, 'Play', (ControllingUserId) => {
+      const optional: Record<string, unknown> = {
+        StartPositionTicks: ticks(param(req.query, 'startPositionTicks')),
+        MediaSourceId: param(req.query, 'mediaSourceId'),
+        AudioStreamIndex: ticks(param(req.query, 'audioStreamIndex')),
+        SubtitleStreamIndex: ticks(param(req.query, 'subtitleStreamIndex')),
+        StartIndex: ticks(param(req.query, 'startIndex')),
+      };
+      return {
+        ItemIds: list(param(req.query, 'itemIds')),
+        PlayCommand: String(param(req.query, 'playCommand') ?? 'PlayNow'),
+        ControllingUserId,
+        ...Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== undefined)),
+      };
+    })
+  );
+
+  router.post('/Sessions/:sessionId/Playing/:command', (req: any, res: any) =>
+    toSession(req, res, 'Playstate', (ControllingUserId) => {
+      const seek = ticks(param(req.query, 'seekPositionTicks'));
+      return { Command: req.params.command, ControllingUserId, ...(seek === undefined ? {} : { SeekPositionTicks: seek }) };
+    })
+  );
+
+  router.post('/Sessions/:sessionId/Viewing', (req: any, res: any) =>
+    toSession(req, res, 'GeneralCommand', (ControllingUserId) => ({
+      Name: 'DisplayContent',
+      ControllingUserId,
+      Arguments: {
+        ItemId: String(param(req.query, 'itemId') ?? ''),
+        ItemName: String(param(req.query, 'itemName') ?? ''),
+        ItemType: String(param(req.query, 'itemType') ?? ''),
+      },
+    }))
+  );
+
+  router.post('/Sessions/:sessionId/Command', (req: any, res: any) =>
+    toSession(req, res, 'GeneralCommand', (ControllingUserId) => ({
+      Name: String(param(req.body, 'Name') ?? ''),
+      ControllingUserId,
+      Arguments: param(req.body, 'Arguments') ?? {},
+    }))
+  );
+
+  router.post('/Sessions/:sessionId/Command/:command', (req: any, res: any) =>
+    toSession(req, res, 'GeneralCommand', (ControllingUserId) => ({ Name: req.params.command, ControllingUserId, Arguments: {} }))
+  );
 
   // Home rows, sort choices and the like live here per user and client.
   const prefsClient = (req: any): string => String(req.query.client ?? req.query.Client ?? '');
@@ -3955,28 +4940,36 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   // after the response.
   const ack = (res: any) => res.status(204).end();
 
-  router.post(['/Sessions/Playing', '/PlayingItems/:itemId'], (req: any, res: any) => {
+  const watchingLive = (event: 'start' | 'progress' | 'stop') => liveReportGuard('report', EMPTY_USER_DATA, (req: any) => {
+    recordLiveWatching(req, req.body || {}, event).catch((error: any) => logger.debug(`Live report failed: ${error?.message || error}`));
+  });
+  const stateGuard = liveReportGuard('state', EMPTY_USER_DATA);
+  router.post(['/Sessions/Playing', '/PlayingItems/:itemId'], watchingLive('start'), (req: any, res: any) => {
     ack(res);
     recordPlaying(req, req.body).catch((error: any) =>
       logger.debug(`Playing report failed: ${error.message}`)
     );
+    const body = req.body || {};
+    memberFor(req, syncPlay)
+      .then((member) => member && noteGroupPlaying(syncPlay, member, String(body.ItemId ?? req.params.itemId ?? ''), String(body.MediaSourceId ?? '')))
+      .catch((error: any) => logger.debug(`SyncPlay release note failed: ${error?.message || error}`));
   });
 
-  router.post(['/Sessions/Playing/Progress', '/PlayingItems/:itemId/Progress'], (req: any, res: any) => {
+  router.post(['/Sessions/Playing/Progress', '/PlayingItems/:itemId/Progress'], watchingLive('progress'), (req: any, res: any) => {
     ack(res);
     recordProgress(req, req.body).catch((error: any) =>
       logger.debug(`Progress report failed: ${error.message}`)
     );
   });
 
-  router.post('/Sessions/Playing/Stopped', (req: any, res: any) => {
+  router.post('/Sessions/Playing/Stopped', watchingLive('stop'), (req: any, res: any) => {
     ack(res);
     recordStopped(req, req.body).catch((error: any) =>
       logger.debug(`Stopped report failed: ${error.message}`)
     );
   });
 
-  router.delete('/PlayingItems/:itemId', (req: any, res: any) => {
+  router.delete('/PlayingItems/:itemId', watchingLive('stop'), (req: any, res: any) => {
     ack(res);
     recordStopped(req, req.body || {}).catch((error: any) =>
       logger.debug(`Stopped report failed: ${error.message}`)
@@ -3995,7 +4988,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   // A client reads the new state back out of the response here rather than
   // trusting a bare acknowledgement, and reports the server as not supporting
   // the operation when the body is empty.
-  const playedState = (itemId: string, played: boolean): any => {
+  const playedState = (itemId: string, played: boolean, at: number | null = null): any => {
     const id = normaliseJellyfinId(itemId);
     return {
       ...EMPTY_USER_DATA,
@@ -4005,17 +4998,19 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       PlayCount: played ? 1 : 0,
       PlaybackPositionTicks: 0,
       PlayedPercentage: played ? 100 : 0,
-      LastPlayedDate: played ? new Date().toISOString() : null,
+      LastPlayedDate: played ? new Date(at ?? Date.now()).toISOString() : null,
     };
   };
 
   // Answered once the table holds the mark: the client reads the item back
   // straight after and would otherwise see the state from before.
-  router.post(['/Users/:userId/PlayedItems/:itemId', '/UserPlayedItems/:itemId'], async (req: any, res: any) => {
-    await recordPlayed(req, { ItemId: req.params.itemId }).catch((error: any) =>
+  router.post(['/Users/:userId/PlayedItems/:itemId', '/UserPlayedItems/:itemId'], stateGuard, async (req: any, res: any) => {
+    // A sync tool sends when the title was watched, so its history keeps that order.
+    const at = clientPlayedAt(req.query.DatePlayed ?? req.query.datePlayed);
+    await recordPlayed(req, { ItemId: req.params.itemId }, 'jellyfin', at).catch((error: any) =>
       logger.debug(`Played report failed: ${error.message}`)
     );
-    res.json(playedState(String(req.params.itemId), true));
+    res.json(playedState(String(req.params.itemId), true, at));
   });
 
   router.post('/AIOStreams/PlayedUpTo/:itemId', async (req: any, res: any) => {
@@ -4030,7 +5025,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.status(204).end();
   });
 
-  router.delete(['/Users/:userId/PlayedItems/:itemId', '/UserPlayedItems/:itemId'], async (req: any, res: any) => {
+  router.delete(['/Users/:userId/PlayedItems/:itemId', '/UserPlayedItems/:itemId'], stateGuard, async (req: any, res: any) => {
     await recordUnplayed(req, { ItemId: req.params.itemId }).catch((error: any) =>
       logger.debug(`Unplayed report failed: ${error.message}`)
     );
@@ -4073,7 +5068,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.json(userData);
   });
 
-  router.post(['/UserItems/:itemId/UserData', '/Users/:userId/Items/:itemId/UserData'], async (req: any, res: any) => {
+  router.post(['/UserItems/:itemId/UserData', '/Users/:userId/Items/:itemId/UserData'], stateGuard, async (req: any, res: any) => {
     try {
       const state = await recordUserData(req, req.body || {});
       if (!state) {
@@ -4082,7 +5077,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       }
       const id = normaliseJellyfinId(String(req.params.itemId));
       res.json({
-        ...playedState(id, state.played),
+        ...playedState(id, state.played, state.at ?? null),
+        ...(!state.played && state.at ? { LastPlayedDate: new Date(state.at).toISOString() } : {}),
         PlaybackPositionTicks: Math.round(state.positionMs * 10000),
         PlayedPercentage: state.played ? 100 : 0,
         ...(state.rating !== undefined ? { Rating: state.rating } : {}),
@@ -4097,7 +5093,13 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const userUUID = req.params.userUUID;
     const itemId = String(req.params.itemId);
     const config = await loadConfig(req);
-    const descriptor = await decodeJellyfinId(itemId);
+    const decoded: any = await decodeLiveId(itemId);
+    const live = await liveFavourite(req, liveTv, decoded, listed);
+    if (live) {
+      res.status(live.status).json(live.body);
+      return;
+    }
+    const descriptor: Descriptor | null = decoded;
     if (!config || !descriptor) {
       res.status(404).json({ Message: 'Item not found' });
       return;
@@ -4139,8 +5141,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     announceTitle(req, config, itemId);
   };
 
-  router.post(['/UserItems/:itemId/Rating', '/Users/:userId/Items/:itemId/Rating'], ratingHandler(false));
-  router.delete(['/UserItems/:itemId/Rating', '/Users/:userId/Items/:itemId/Rating'], ratingHandler(true));
+  router.post(['/UserItems/:itemId/Rating', '/Users/:userId/Items/:itemId/Rating'], stateGuard, ratingHandler(false));
+  router.delete(['/UserItems/:itemId/Rating', '/Users/:userId/Items/:itemId/Rating'], stateGuard, ratingHandler(true));
 
   router.post(['/Users/:userId/FavoriteItems/:itemId', '/UserFavoriteItems/:itemId'], favouriteHandler(true));
   router.delete(['/Users/:userId/FavoriteItems/:itemId', '/UserFavoriteItems/:itemId'], favouriteHandler(false));
@@ -4173,9 +5175,7 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
     const userUUID = String(req.params.userUUID);
     const password = req.body?.password;
 
-    const accountId = req.session?.accountId;
-    // Jellyfin admin (fork): the dashboard admin counts as an owner.
-    const owns = require('../jellyfinAdmin/adminAuth').isDashboardAdmin(req) || (Boolean(accountId) && (await database.ownsConfig(accountId, userUUID)));
+    const owns = await require('../configAccess').holdsConfig(req, userUUID);
     const verified = !owns && password ? await database.verifyUserAndGetConfig(userUUID, String(password)) : null;
     if (!owns && !verified) {
       res.status(401).json({ error: 'Sign in or enter the configuration password to approve a device' });
@@ -4197,8 +5197,7 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
     const userUUID = String(req.params.userUUID);
     const password = req.body?.password;
 
-    const accountId = req.session?.accountId;
-    const owns = require('../jellyfinAdmin/adminAuth').isDashboardAdmin(req) || (Boolean(accountId) && (await database.ownsConfig(accountId, userUUID)));
+    const owns = await require('../configAccess').holdsConfig(req, userUUID);
     const verified = !owns && password ? await database.verifyUserAndGetConfig(userUUID, String(password)) : null;
     if (!owns && !verified) {
       res.status(401).json({ error: 'Sign in or enter the configuration password to read the watched points' });
@@ -4218,8 +5217,7 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
     const userUUID = String(req.params.userUUID);
     const password = req.body?.password;
 
-    const accountId = req.session?.accountId;
-    const owns = require('../jellyfinAdmin/adminAuth').isDashboardAdmin(req) || (Boolean(accountId) && (await database.ownsConfig(accountId, userUUID)));
+    const owns = await require('../configAccess').holdsConfig(req, userUUID);
     const verified = !owns && password ? await database.verifyUserAndGetConfig(userUUID, String(password)) : null;
     if (!owns && !verified) {
       res.status(401).json({ error: 'Sign in or enter the configuration password to change the watched point' });
@@ -4248,9 +5246,7 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
     const userUUID = String(req.params.userUUID);
     const password = req.body?.password;
 
-    const accountId = req.session?.accountId;
-    // Jellyfin admin (fork): the dashboard admin counts as an owner.
-    const owns = require('../jellyfinAdmin/adminAuth').isDashboardAdmin(req) || (Boolean(accountId) && (await database.ownsConfig(accountId, userUUID)));
+    const owns = await require('../configAccess').holdsConfig(req, userUUID);
     const verified = !owns && password ? await database.verifyUserAndGetConfig(userUUID, String(password)) : null;
     if (!owns && !verified) {
       res.status(401).json({ error: 'Sign in or enter the configuration password to forget imported history' });
@@ -4269,8 +5265,7 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
     const userUUID = String(req.params.userUUID);
     const password = req.body?.password;
 
-    const accountId = req.session?.accountId;
-    const owns = require('../jellyfinAdmin/adminAuth').isDashboardAdmin(req) || (Boolean(accountId) && (await database.ownsConfig(accountId, userUUID)));
+    const owns = await require('../configAccess').holdsConfig(req, userUUID);
     const verified = !owns && password ? await database.verifyUserAndGetConfig(userUUID, String(password)) : null;
     if (!owns && !verified) {
       res.status(401).json({ error: 'Sign in or enter the configuration password to import a watchlist' });

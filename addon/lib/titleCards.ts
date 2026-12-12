@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { hasAgeRatingCap } from '../utils/ageRating';
 import { mapWithConcurrency } from '../utils/concurrency';
 import { envInt } from '../utils/envNumber';
@@ -79,16 +81,21 @@ async function titleCard(config: any, row: any, kind: Kind): Promise<any> {
   return card;
 }
 
-export async function titleCards(config: any, userUUID: string, rows: any[]): Promise<any[]> {
-  const { isAnimeTitle } = require('./jellyfin/canonicalIds');
+/** A row whose card could not be built: kept as it is, except a Simkl row, whose name, art and type are Simkl's own (null). */
+const unbuilt = (row: any): any | null => (row._artSource === 'simkl' ? null : row);
+
+/** Each row's card, in order. A Simkl row whose card could not be built is null. */
+export async function titleCards(config: any, userUUID: string, rows: any[]): Promise<Array<any | null>> {
+  const { animeOpenId, isAnimeTitle } = require('./jellyfin/canonicalIds');
   const scoped = { ...config, userUUID };
   const full = hasAgeRatingCap(config);
   return mapWithConcurrency(rows, envInt('TITLE_CARD_CONCURRENCY', 8, 1), async (row: any) => {
     const kind: Kind = row.type === 'movie' ? 'movie' : 'series';
     if (full || isAnimeTitle(String(row.id), kind)) {
-      return (await previewMeta(config, userUUID, kind, String(row.id)).catch(() => null)) ?? row;
+      const id = await animeOpenId(String(row.id), kind, config, { imdb: row._imdbId }).catch(() => String(row.id));
+      return (await previewMeta(config, userUUID, kind, id).catch(() => null)) ?? unbuilt(row);
     }
-    return titleCard(scoped, row, kind).catch(() => row);
+    return titleCard(scoped, row, kind).catch(() => unbuilt(row));
   });
 }
 

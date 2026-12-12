@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
+import type { MergeMode } from './mergeModes';
+
 export type TileShape = 'POSTER' | 'LANDSCAPE' | 'SQUARE';
 export type CollectionViewMode = 'TABBED_GRID' | 'ROWS' | 'FOLLOW_LAYOUT';
 
@@ -34,6 +38,9 @@ export interface FolderDraft {
   titleLogoUrl?: string;
   sources: SourceDraft[];
   folders?: FolderDraft[];
+  /** How a Jellyfin client is served several sources; clients that read the list combine it themselves. */
+  mergeMode?: MergeMode;
+  randomizePerPage?: boolean;
 }
 
 export interface CollectionDraft {
@@ -261,6 +268,14 @@ export function removeFolder(folders: FolderDraft[], id: string): FolderDraft[] 
   return folders
     .filter(folder => folder.id !== id)
     .map(folder => (folder.folders?.length ? { ...folder, folders: removeFolder(folder.folders, id) } : folder));
+}
+
+/** How a client lays out a folder's sources; following the layout sends none, so the client picks. */
+export function folderLayout(collection: CollectionDraft): { layout?: 'rows'; showAll?: false } {
+  return {
+    ...(collection.viewMode === 'ROWS' ? { layout: 'rows' as const } : {}),
+    ...(collection.showAllTab === false ? { showAll: false as const } : {}),
+  };
 }
 
 export function hasNuvioCollectionSettings(entry: CollectionDraft): boolean {

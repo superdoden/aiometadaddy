@@ -1,5 +1,5 @@
-import { adminAuthHeaders } from '@/lib/adminRequestAuth';
-
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 export type IntegrationProvider = 'trakt' | 'simkl' | 'anilist' | 'mal' | 'movielens';
 
 interface PersistArgs {
@@ -24,7 +24,7 @@ export async function persistIntegrationCredential(
   try {
     const response = await fetch('/api/integrations/credential', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...adminAuthHeaders() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userUUID, password, provider, tokenId, ...(profile ? { profile } : {}) }),
     });
     const data = await response.json().catch(() => ({}));
@@ -40,7 +40,7 @@ export async function disconnectCardAccount(path: string, userUUID: string, prof
   try {
     const response = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...adminAuthHeaders() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userUUID, profile, password }),
     });
     if (response.ok || response.status === 404) return { ok: true };

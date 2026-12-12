@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 // Core type definitions for the AIOMetadata backend
+
+import type { LiveTvPick } from '../lib/jellyfin/livetv/pick';
 
 export interface UserConfig {
   language?: string;
@@ -6,11 +10,26 @@ export interface UserConfig {
   jellyfinStreamUrl?: string;
   jellyfinLatestRows?: boolean;
   jellyfinMarkUnaired?: boolean;
+  /** SyncPlay lists the release another member is playing first. On when unset. */
+  jellyfinMatchReleases?: boolean;
   jellyfinUpcomingMode?: 'airing';
+  /** Films in Upcoming and the calendar are dated by their first home release. Release date when unset. */
+  jellyfinFilmDates?: 'home';
   /** Where a title's similar titles come from. TMDB when unset. */
   jellyfinSimilarSource?: 'simkl';
   /** Playback is reported by the client, so the subtitle trigger is not used. */
   playbackReporting?: boolean;
+  /** Jellyfin plays reach the trackers under playback reporting. On when unset. */
+  jellyfinScrobbling?: boolean;
+  /** Stremio player and library events are received under playback reporting. */
+  stremioScrobbling?: boolean;
+  stremioLibraryWatchlist?: boolean;
+  /** When the Stremio switch was last turned on, to tell whether the installed manifest predates it. */
+  stremioScrobblingSince?: number;
+  /** Plays sent by the user's own Plex, Jellyfin or Emby server to its webhook link. */
+  mediaServerScrobbling?: boolean;
+  /** The secret part of that link. */
+  mediaServerWebhookKey?: string;
   /** Password a Jellyfin client signs in with, for accounts that have no configuration password. */
   jellyfinAppPassword?: string;
   /** Tracker the Jellyfin resume shelf reads from. `auto` picks a capable one. */
@@ -21,10 +40,15 @@ export interface UserConfig {
   /** The main user's PIN: 4 to 12 digits as typed, or the hash the server saved it as. */
   jellyfinUserPin?: string;
   jellyfinUserTags?: string[];
+  /** The Live TV groups picked for the main user. */
+  jellyfinUserLiveTv?: LiveTvPick;
+  jellyfinUserHiddenTags?: string[];
   jellyfinUserHandoffNames?: string[];
   jellyfinSkipSource?: 'auto' | 'off' | 'publicmetadb' | 'aniskip' | 'introdb' | Array<'publicmetadb' | 'aniskip' | 'introdb'>;
+  /** A play stopped in the end credits counts as watched. */
+  jellyfinCreditsWatched?: boolean;
   jellyfinWatchlistServices?: string[];
-  jellyfinUsers?: Array<{ id: string; name: string; avatar?: string; tags: string[]; trackers?: boolean; trackerSource?: string; skipSource?: string | string[]; watchlistServices?: string[]; handoffNames?: string[]; accounts?: any; streamUrl?: string; pin?: string }>;
+  jellyfinUsers?: Array<{ id: string; name: string; avatar?: string; tags: string[]; hiddenTags?: string[]; trackers?: boolean; trackerSource?: string; skipSource?: string | string[]; creditsWatched?: boolean; watchlistServices?: string[]; handoffNames?: string[]; accounts?: any; streamUrl?: string; pin?: string; liveTv?: LiveTvPick }>;
   /** Serve the collection layout's images through this instance's image cache. */
   collectionImagesViaCache?: boolean;
   providers?: {
@@ -56,6 +80,8 @@ export interface UserConfig {
     /** MovieLens credential ID stored in oauth_tokens table (provider 'movielens') */
     movieLensCredId?: string;
     publicmetadb?: string;
+    /** A key for a web search engine's hosted API, under the engine's id (utils/webSearch/engines.ts). */
+    [engine: string]: string | undefined;
   };
   mdblistWatchTracking?: boolean;
   traktWatchTracking?: boolean;
@@ -73,9 +99,7 @@ export interface UserConfig {
     { movie?: boolean; series?: boolean }
   >>;
   /** Poster rating provider: 'rpdb' for RatingPosterDB, 'top' for Top Poster API, or 'custom' for custom URL patterns */
-  trailerProvider?: 'default' | 'addon';
   criticRatings?: boolean;
-  trailerAddonUrl?: string;
   posterRatingProvider?: 'rpdb' | 'top' | 'custom';
   catalogs?: Catalog[];
   streaming?: StreamingConfig[];
@@ -104,6 +128,10 @@ export interface UserConfig {
   tvdbEpisodeOrders?: Record<string, string>;
   tvdbNormalizeYearSeasons?: boolean;
   tvdbShowSeasonNumbering?: Record<string, 'years' | 'sequential'>;
+  /** Where trailers come from: the metadata provider ('default', also when absent) or a trailer addon */
+  trailerProvider?: 'default' | 'addon';
+  /** Manifest URL of the trailer addon; its own options travel in the URL */
+  trailerAddonUrl?: string;
   castCount?: number;
   blurThumbs?: boolean;
   displayAgeRating?: boolean;

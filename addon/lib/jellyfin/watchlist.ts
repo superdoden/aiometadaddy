@@ -1,4 +1,7 @@
-import { fetchMeta, metaToBaseItem } from './items';
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
+import consola from 'consola';
+import { fetchMeta, metaToBaseItem, sortItems, sortKeys, sortValuesOf, type SortValues } from './items';
 import { clientHasOwnWatchlist } from './context';
 import { profileKey, writesTrackers } from './profiles';
 import { invalidateDatedShelves } from './resume';
@@ -9,6 +12,7 @@ import { envInt } from '../../utils/envNumber';
 
 const database: any = require('../database');
 const idMapper: any = require('../id-mapper');
+const logger = consola.withTag('Jellyfin');
 
 interface HeldWatchlist {
   rows: WatchlistEntry[];
@@ -16,29 +20,72 @@ interface HeldWatchlist {
   complete: boolean;
 }
 
-const trackerMemo = new LRUCache<string, HeldWatchlist>({
+interface MemoWatchlist extends HeldWatchlist {
+  need: number;
+  readAt: number;
+}
+
+// A held row costs about 220 to 300 bytes of heap.
+const ROW_BYTES = 256;
+
+// Held past its freshness up to a ceiling, so a copy past its time can still answer a caller that takes one;
+// the budget bounds what an instance with many users holds.
+const trackerMemo = new LRUCache<string, MemoWatchlist>({
   max: envInt('JELLYFIN_RESUME_CACHE_MAX', 500, 1),
-  ttl: envInt('JELLYFIN_WATCHLIST_MEMO_TTL', 60, 1) * 1000,
+  maxSize: Math.max(1, Math.floor(envInt('JELLYFIN_WATCHLIST_MEMORY_MB', 32, 1) * 1024 * 1024 * 3 / 4)),
+  sizeCalculation: (held) => ROW_BYTES * (held.rows.length + 1),
+  ttlAutopurge: true,
 });
 const trackerInFlight = new Map<string, Promise<HeldWatchlist>>();
+
+const memoFreshMs = () => envInt('JELLYFIN_WATCHLIST_MEMO_TTL', 60, 1) * 1000;
+const memoHeldMs = () => Math.max(envInt('JELLYFIN_WATCHLIST_HELD_TTL', 21600, 60) * 1000, memoFreshMs());
+
+// A quarter of the watchlist budget, the rest staying with the tracker copies.
+const listedMemo = new LRUCache<string, Set<string>>({
+  max: envInt('JELLYFIN_RESUME_CACHE_MAX', 500, 1),
+  maxSize: Math.max(1, Math.floor(envInt('JELLYFIN_WATCHLIST_MEMORY_MB', 32, 1) * 1024 * 1024 / 4)),
+  sizeCalculation: (ids) => 128 * (ids.size + 1),
+});
+let listedGeneration = 0;
+
+function forgetListed(userUUID: string): void {
+  listedGeneration++;
+  for (const key of [...listedMemo.keys()]) if (key.startsWith(`${userUUID}:`)) listedMemo.delete(key);
+}
+
+/** Every watchlisted title's id, held briefly for a flag asked on every progress save. */
+export async function listedIds(userUUID: string, config: any): Promise<Set<string>> {
+  const key = trackerMemoKey(config, userUUID);
+  const held = listedMemo.get(key);
+  if (held) return held;
+  const generation = listedGeneration;
+  const { entries } = await watchlistEntries(userUUID, config, Number.MAX_SAFE_INTEGER, true);
+  const ids = new Set(entries.map((entry) => String(entry.metaId)));
+  if (generation === listedGeneration) listedMemo.set(key, ids, { ttl: memoFreshMs() });
+  return ids;
+}
+
+const covers = (held: HeldWatchlist, need: number): boolean => held.exhausted || held.rows.length >= need;
 
 function trackerMemoKey(config: any, userUUID: string): string {
   return `${userUUID}:${profileKey(config)}:${JSON.stringify(config?.jellyfinWatchlistServices ?? null)}`;
 }
 
-/** A shelf is read only as far as the caller needs; a held read serves any smaller window. */
-function trackerWatchlistShared(config: any, userUUID: string, need: number): Promise<HeldWatchlist> {
-  const key = `${trackerMemoKey(config, userUUID)}:${need}`;
-  for (const [candidate, held] of trackerMemo.entries()) {
-    if (!candidate.startsWith(`${trackerMemoKey(config, userUUID)}:`)) continue;
-    if (held.exhausted || held.rows.length >= need) return Promise.resolve(held);
-  }
+function readTrackerWatchlist(config: any, userUUID: string, need: number): Promise<HeldWatchlist> {
+  const prefix = `${trackerMemoKey(config, userUUID)}:`;
+  const key = `${prefix}${need}`;
   const running = trackerInFlight.get(key);
   if (running) return running;
   const work = trackerWatchlist(config, userUUID, need)
     .then((built) => {
       const held = { rows: built.rows, exhausted: built.exhausted, complete: built.complete };
-      if (built.complete) trackerMemo.set(key, held);
+      if (built.complete) {
+        // An older copy this one covers would only ever be passed over for it.
+        const covered = [...trackerMemo.entries()].filter(([candidate, older]) => candidate !== key && candidate.startsWith(prefix) && covers(held, older.need));
+        for (const [candidate] of covered) trackerMemo.delete(candidate);
+        trackerMemo.set(key, { ...held, need, readAt: Date.now() }, { ttl: memoHeldMs() });
+      }
       return held;
     })
     .finally(() => {
@@ -46,6 +93,25 @@ function trackerWatchlistShared(config: any, userUUID: string, need: number): Pr
     });
   trackerInFlight.set(key, work);
   return work;
+}
+
+/**
+ * A shelf is read only as far as the caller needs; a held read serves any smaller window.
+ * Past its time it is read again; with [takesHeld], the held copy answers meanwhile.
+ */
+function trackerWatchlistShared(config: any, userUUID: string, need: number, takesHeld = false): Promise<HeldWatchlist> {
+  const prefix = `${trackerMemoKey(config, userUUID)}:`;
+  let stale: MemoWatchlist | null = null;
+  for (const [candidate, held] of trackerMemo.entries()) {
+    if (!candidate.startsWith(prefix) || !covers(held, need)) continue;
+    if (Date.now() - held.readAt < memoFreshMs()) return Promise.resolve(held);
+    stale ??= held;
+  }
+  if (!stale || !takesHeld) return readTrackerWatchlist(config, userUUID, need);
+  readTrackerWatchlist(config, userUUID, stale.need).catch((error: any) =>
+    logger.debug(`Watchlist refresh failed: ${error?.message || error}`)
+  );
+  return Promise.resolve(stale);
 }
 
 async function identityOf(metaId: string, mediaType: 'movie' | 'series' | 'anime', config: any): Promise<string> {
@@ -58,9 +124,11 @@ const showOf = (identity: string): string => identity.split('#')[0];
 
 const sameTitle = (a: string, b: string): boolean => a === b || showOf(a) === b || showOf(b) === a;
 
+/** The held copies count as past their time; a change made here is already in the server's own rows. */
 export function invalidateWatchlist(userUUID: string): void {
-  for (const key of [...trackerMemo.keys()]) {
-    if (String(key).startsWith(`${userUUID}:`)) trackerMemo.delete(key);
+  forgetListed(userUUID);
+  for (const [key, held] of trackerMemo.entries()) {
+    if (String(key).startsWith(`${userUUID}:`)) held.readAt = 0;
   }
 }
 
@@ -74,11 +142,14 @@ async function fillMetaTypes(table: 'jellyfin_watchlist', userUUID: string, prof
   });
 }
 
-// Picked shelves are the favourites; a change made here stands only until their caches catch up.
-export async function watchlistEntries(userUUID: string, config: any, need = Number.MAX_SAFE_INTEGER): Promise<{ entries: WatchlistEntry[]; exhausted: boolean; complete: boolean }> {
+/**
+ * Picked shelves are the favourites; a change made here stands only until their caches catch up.
+ * [takesHeld] answers from a held read past its time, for a title's flag, which must not wait on a tracker.
+ */
+export async function watchlistEntries(userUUID: string, config: any, need = Number.MAX_SAFE_INTEGER, takesHeld = false): Promise<{ entries: WatchlistEntry[]; exhausted: boolean; complete: boolean }> {
   const profile = profileKey(config);
   const rows: any[] = await database.listWatchlist(userUUID, profile).catch(() => []);
-  const held = await trackerWatchlistShared(config, userUUID, need);
+  const held = await trackerWatchlistShared(config, userUUID, need, takesHeld);
   const tracker = held.rows;
 
   const since = watchlistPicks(config).size ? Date.now() - (await shelfCacheWindowMs(config)) : -Infinity;
@@ -92,7 +163,8 @@ export async function watchlistEntries(userUUID: string, config: any, need = Num
     const metaId = String(row.meta_id);
     if (Number(row.listed)) {
       const mediaType = row.media_type === 'movie' ? 'movie' : row.media_type === 'anime' ? 'anime' : 'series';
-      out.set(metaId, { metaId, mediaType, kind: mediaType === 'movie' ? 'movies' : mediaType, addedAt: Number(row.updated_at) || 0, ...(row.meta_type === 'movie' ? { film: true } : {}) });
+      const sort = out.get(metaId)?.sort;
+      out.set(metaId, { metaId, mediaType, kind: mediaType === 'movie' ? 'movies' : mediaType, addedAt: Number(row.updated_at) || 0, ...(sort ? { sort } : {}), ...(row.meta_type === 'movie' ? { film: true } : {}) });
     } else if (out.has(metaId)) {
       out.delete(metaId);
     }
@@ -103,6 +175,25 @@ export async function watchlistEntries(userUUID: string, config: any, need = Num
 
 export function entryItemType(entry: WatchlistEntry): 'Movie' | 'Series' {
   return entry.mediaType === 'movie' || entry.film ? 'Movie' : 'Series';
+}
+
+/** Orders favourites by SortBy and SortOrder on each entry's own values; only a title its list gave none for is looked up. */
+export async function orderWatchlist(userUUID: string, entries: WatchlistEntry[], sortBy: unknown, sortOrder: unknown, concurrency: number): Promise<WatchlistEntry[]> {
+  const keys = sortKeys(sortBy);
+  if (!keys.length) return entries;
+  const values = new Map<WatchlistEntry, SortValues | undefined>(entries.map((entry) => [entry, entry.sort]));
+  if (keys.some((key) => key !== 'datecreated' && key !== 'random')) {
+    await mapWithConcurrency(entries.filter((entry) => !entry.sort), concurrency, async (entry: WatchlistEntry) => {
+      const meta = await fetchMeta(userUUID, entryItemType(entry) === 'Movie' ? 'movie' : 'series', entry.metaId);
+      if (meta) values.set(entry, sortValuesOf(meta));
+    });
+  }
+  // DateCreated is the day it was listed, as watchlistItems gives it, else the release date.
+  const rows = entries.map((entry) => {
+    const own = values.get(entry);
+    return { entry, ...own, DateCreated: entry.addedAt > 0 ? new Date(entry.addedAt).toISOString() : own?.PremiereDate ?? null };
+  });
+  return sortItems(rows, sortBy, sortOrder).map(({ entry }) => entry);
 }
 
 export async function watchlistItems(userUUID: string, config: any, serverId: string, entries: WatchlistEntry[], concurrency: number): Promise<any[]> {
@@ -140,14 +231,14 @@ async function itemIdentities(item: any, descriptor: any, config: any, resolve: 
   return [...new Set([...(known ? [known] : []), resolved])];
 }
 
-export async function applyWatchlistState(items: any[], userUUID: string, config: any, descriptors: Map<string, any>): Promise<void> {
+export async function applyWatchlistState(items: any[], userUUID: string, config: any, descriptors: Map<string, any>, held?: WatchlistEntry[]): Promise<void> {
   const titles = items.filter((item: any) => {
     const kind = descriptors.get(String(item?.Id))?.k;
     return item?.UserData && (kind === 'movie' || kind === 'series');
   });
   if (!titles.length) return;
 
-  const entries = (await watchlistEntries(userUUID, config)).entries;
+  const entries = held ?? (await watchlistEntries(userUUID, config, Number.MAX_SAFE_INTEGER, true)).entries;
   const listed = new Set(entries.map((entry) => entry.metaId));
   const identities = new Set(entries.flatMap((entry) => (entry.identity ? [entry.identity] : [])));
   const shows = new Set([...identities].map(showOf));
@@ -225,6 +316,7 @@ export async function setWatchlisted(userUUID: string, config: any, descriptor: 
   for (const entry of siblings) {
     await database.setWatchlisted(userUUID, profile, entry.metaId, entry.mediaType, false, entry.mediaType === 'movie' || entry.film ? 'movie' : 'series');
   }
+  forgetListed(userUUID);
   invalidateDatedShelves(userUUID);
   if (writesTrackers(config)) {
     const { enqueueTrackerWrites, hasCredential } = require('../trackerOutbox');
@@ -235,6 +327,42 @@ export async function setWatchlisted(userUUID: string, config: any, descriptor: 
     })));
   }
   return true;
+}
+
+/**
+ * A title watched here leaves this server's own watchlist, as it would a tracker's: a film once watched, a show
+ * once any episode is. That holds while the list is not picked too, so it is current whenever it is picked again.
+ * A tracker's watchlist is left to the tracker, which applies its own rule.
+ */
+export function leaveWatchlistOnWatch(userUUID: string, config: any, descriptors: any[]): void {
+  const titles = [...new Map(descriptors.filter((d) => d?.i && (d.k === 'movie' || d.k === 'episode')).map((d) => [`${d.k}:${d.i}`, d])).values()];
+  if (!titles.length) return;
+  (async () => {
+    const profile = profileKey(config);
+    const listed: any[] = (await database.listWatchlist(userUUID, profile)).filter((row: any) => Number(row.listed));
+    if (!listed.length) return;
+    const isFilm = (row: any) => row.media_type === 'movie' || row.meta_type === 'movie';
+    // While the list is not picked, the row keeps its date, or a fresh removal would hide the title on the trackers' lists.
+    const keepsServer = keepsServerWatchlist(config);
+    let removed = 0;
+    for (const title of titles) {
+      const film = title.k === 'movie';
+      const rows = listed.filter((row) => isFilm(row) === film && Number(row.listed));
+      if (!rows.length) continue;
+      const target = await identityOf(String(title.i), film ? 'movie' : mediaTypeOf(title.t), config);
+      for (const row of rows) {
+        const same = String(row.meta_id) === String(title.i) || sameTitle(await identityOf(String(row.meta_id), mediaTypeOf(row.media_type), config), target);
+        if (!same) continue;
+        await database.setWatchlisted(userUUID, profile, String(row.meta_id), row.media_type, false, isFilm(row) ? 'movie' : 'series', keepsServer ? undefined : Number(row.updated_at) || 0);
+        row.listed = 0;
+        removed++;
+      }
+    }
+    if (removed) {
+      invalidateWatchlist(userUUID);
+      invalidateDatedShelves(userUUID);
+    }
+  })().catch((error: any) => logger.debug(`Leaving the watchlist on a watch failed: ${error?.message || error}`));
 }
 
 /** Copies the services' watchlists into this server's own, keeping each title's date added there. */

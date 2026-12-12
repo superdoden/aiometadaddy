@@ -172,8 +172,8 @@ export function registerJellyfinAdminRoutes(addon: any, requireDashboardAdmin: a
 
     const copy: any = {};
     for (const [key, value] of Object.entries(JSON.parse(JSON.stringify(source)))) {
-      // The source's Jellyfin server and its AIOManager/Hydra accounts stay with the source.
-      if (!key.startsWith('jellyfin') && !['configHash', 'managers', 'managerAccounts'].includes(key)) copy[key] = value;
+      // The source's Jellyfin server, AIOManager/Hydra accounts, notification links and webhook key stay with the source.
+      if (!key.startsWith('jellyfin') && !['configHash', 'managers', 'managerAccounts', 'notificationLinks', 'mediaServerWebhookKey'].includes(key)) copy[key] = value;
     }
     const uuid = database.generateUserUUID();
     await database.saveUserConfig(uuid, await database.hashPassword(password), { ...copy, configVersion: Date.now(), lastModified: Date.now() });

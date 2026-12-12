@@ -1,13 +1,18 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { imageTag } from './imageTags';
-import { LRUCache } from 'lru-cache';
 import { envInt } from '../../utils/envNumber';
 import { encodeJellyfinId } from './ids';
 import { collectionFolder, EMPTY_USER_DATA } from './dto';
-import { fetchWindow, includeTypesFilter, isLandscapeCatalog, knownCatalogLength, metaToBaseItem, rememberImages, servedOrder, showLandscape, warmCatalogLengths } from './items';
+import { catalogCannotServe, fetchWindow, includeTypesFilter, listFilterKey, type ExtraFilters, type StudioFilter, type Window, isLandscapeCatalog, knownCatalogLength, knownPageLength, learnListLength, metaToBaseItem, rememberImages, servedOrder, showLandscape, warmCatalogLengths } from './items';
 import { getCatalogs, requiresGenre, viewIdFor, viewTypeFor, type CatalogRef } from './views';
 import { viewerAccountOwner, viewerReadsExtensions } from './viewer';
-import { profileTags } from './profiles';
-import { findFolder, subFolders, type CollectionDraft, type FolderDraft, type SourceDraft } from '../collectionBuilder/types';
+import { profileHiddenTags, profileTags } from './profiles';
+import { walkRecords } from './walkRecords';
+import { findFolder, folderLayout, subFolders, type CollectionDraft, type FolderDraft, type SourceDraft } from '../collectionBuilder/types';
+import { tagsAllow } from '../collectionBuilder/tagScope';
+import { FOLDER_MERGE_MODE, mergeModeOf, type MergeMode } from '../collectionBuilder/mergeModes';
+import { mergedDedupKey, shuffleMetas } from '../../utils/mergedCatalog';
 
 // A builder collection is a library of box sets; a folder is one box set whose sources are its members.
 
@@ -21,13 +26,9 @@ export function animatedPosterOf(folder: FolderDraft): string | undefined {
   return folder.focusGifEnabled !== false ? imageOf(folder.focusGifUrl) : undefined;
 }
 
-/** An entry with tags is for the users holding one of them; the unrestricted user sees every entry. */
+/** A collection is listed as a catalog would be, by the tags the user is shown and the ones hidden from them. */
 export function entryVisible(entry: any, config: any): boolean {
-  const wanted = Array.isArray(entry?.tags) ? entry.tags.filter(Boolean) : [];
-  if (!wanted.length) return true;
-  const held = new Set(profileTags(config).map((t) => t.toLowerCase()));
-  if (!held.size) return true;
-  return wanted.some((t: string) => held.has(String(t).toLowerCase()));
+  return tagsAllow({ show: profileTags(config), hide: profileHiddenTags(config) }, entry?.tags);
 }
 
 export function builderCollections(config: any): CollectionDraft[] {
@@ -145,10 +146,12 @@ function boxSetItem(serverId: string, catalogs: CatalogRef[], collection: Collec
   const backdrop = imageOf(folder.heroBackdropUrl);
   const logo = imageOf(folder.titleLogoUrl);
   const animated = animatedPosterOf(folder);
+  const video = imageOf(folder.heroVideoUrl);
   const sources = viewerReadsExtensions() ? sourceRows(catalogs, folder) : [];
   const extensions = {
     ...(animated ? { animatedPoster: animated } : {}),
-    ...(sources.length ? { sources } : {}),
+    ...(video ? { backgroundVideo: video } : {}),
+    ...(sources.length ? { sources, ...folderLayout(collection) } : {}),
   };
   if (cover || backdrop || logo) rememberImages(serverId, id, { primary: cover, backdrop, logo });
 
@@ -243,20 +246,48 @@ export async function collectionViews(userUUID: string, config: any, serverId: s
 export interface MembersPage {
   items: any[];
   hasMore: boolean;
+  truncated?: boolean;
+  /** How many titles the folder holds, on a page with more behind it, where that is known exactly. */
+  listed?: number;
+  /** The most titles the folder can hold, on a page asked at or past that. */
+  length?: number;
 }
 
 interface MemberCursor {
-  nextIndex: number;
   sourceIndex: number;
   sourceOffset: number;
-  seen: Set<string>;
+  failures: number;
 }
 
-const memberCursors = new LRUCache<string, MemberCursor>({
-  max: 50,
-  ttl: envInt('JELLYFIN_FOLDER_CURSOR_TTL', 600, 30) * 1000,
+// A catalog that fails this many reads in a row is passed over, as one that stays down would block the rest.
+const FAILED_READS_BEFORE_SKIP = 2;
+
+// Both walks share one budget of shown titles; their keys never meet.
+const walks = walkRecords<MemberCursor | MixCursor>({
+  max: 1000,
+  maxIds: envInt('JELLYFIN_FOLDER_CURSOR_IDS', 200000, 25001),
+  ttlMs: envInt('JELLYFIN_FOLDER_CURSOR_TTL', 600, 30) * 1000,
 });
 const MEMBER_CURSOR_MAX_IDS = 25000;
+
+const catalogPageSize = (): number => envInt('CATALOG_LIST_ITEMS_SIZE', 20, 1);
+
+// An anime season entry carries its series' IMDb id, which its sibling seasons share, so it is known by its own id.
+const ANIME_ID = /^(mal|kitsu|anilist|anidb):/;
+
+function firstSight(seen: Set<string>, meta: any, added: string[]): boolean {
+  const key = ANIME_ID.test(String(meta?.id ?? '')) ? String(meta.id) : mergedDedupKey(meta);
+  if (!key || seen.has(key)) return false;
+  seen.add(key);
+  added.push(key);
+  return true;
+}
+
+function memberItem(meta: any, catalog: CatalogRef, serverId: string, parentId: string, landscape: boolean): any {
+  const item = metaToBaseItem(meta, catalog.type, serverId, parentId);
+  if (landscape) showLandscape([item]);
+  return item;
+}
 
 function catalogOffersNone(catalog: CatalogRef): boolean {
   const extra = (catalog.extra ?? []).find((e: any) => e?.name === 'genre');
@@ -294,6 +325,13 @@ export async function boxSetGenres(
   return { catalog: sources[0]?.catalog ?? null, genres: [...seen.values()] };
 }
 
+/** The filters a box set listing applies beside its types, genre and ratings. */
+export interface MemberFilters {
+  years?: unknown;
+  studios?: StudioFilter | null;
+  extra?: ExtraFilters | null;
+}
+
 export async function boxSetMembers(
   userUUID: string,
   config: any,
@@ -303,7 +341,9 @@ export async function boxSetMembers(
   startIndex: number,
   limit: number,
   includeItemTypes?: string,
-  genre?: string
+  genre?: string,
+  officialRatings?: string,
+  filters: MemberFilters = {}
 ): Promise<MembersPage> {
   const sources = visibleSources(await getCatalogs(userUUID, config), folder)
     .map((entry) => ({ ...entry, genre: genre ? genreFor(entry.source, entry.catalog, genre) : pinnedGenre(entry.source) }))
@@ -311,21 +351,67 @@ export async function boxSetMembers(
   const parentId = boxSetId(collection, folder);
   const tags = profileTags(config);
   const extrasOf = (entry: { genre: string | null }): Record<string, string> => (entry.genre ? { genre: entry.genre } : {});
+  const filterKey = listFilterKey(includeItemTypes, officialRatings, filters.years, filters.studios, filters.extra);
 
   const cursorKey = JSON.stringify([
-    userUUID, collection.id, folder.id, includeItemTypes ?? '', genre ?? '', tags, viewerAccountOwner(),
+    userUUID, collection.id, folder.id, filterKey, genre ?? '', tags, viewerAccountOwner(),
     sources.map(({ catalog, genre: served }) => [catalog.type, catalog.id, served ?? '']),
   ]);
-  const held = memberCursors.get(cursorKey);
+  // The sources' lengths added up, worked out once for the request and only when it is asked for. Titles that
+  // several sources share are served once, so the sum is the folder's own length only when one source counts.
+  let summed: Promise<{ sum: number; exact: boolean } | null> | undefined;
+  const bound = (): Promise<{ sum: number; exact: boolean } | null> => {
+    summed ??= (async () => {
+      let sum = 0;
+      let counted = 0;
+      for (const entry of sources) {
+        if (catalogCannotServe(entry.catalog, includeItemTypes)) continue;
+        const length = await learnListLength(userUUID, entry.catalog, extrasOf(entry), tags, filterKey);
+        if (length === undefined) return null;
+        sum += length;
+        counted += 1;
+      }
+      return { sum, exact: counted <= 1 };
+    })().catch(() => null);
+    return summed;
+  };
+  const withListed = async (page: MembersPage): Promise<MembersPage> => {
+    if (!page.hasMore) return page;
+    const known = await bound();
+    return known?.exact ? { ...page, listed: known.sum } : page;
+  };
+
+  // Nothing lies at or past the sum, so such a page is answered without reading the sources.
+  if (startIndex > 0) {
+    const known = await bound();
+    if (known && startIndex >= known.sum) return { items: [], hasMore: false, length: known.sum };
+  }
+
+  const mode = mergeModeOf(folder.mergeMode, FOLDER_MERGE_MODE);
+  const shuffled = Boolean(folder.randomizePerPage) && folder.sources.length > 1;
+  if (sources.length > 1 && mode !== 'sequential') {
+    const page = await mixedMembers({
+      userUUID, config, serverId, parentId, sources, mode, startIndex, limit, includeItemTypes, officialRatings, filters, tags, filterKey,
+      cursorKey: `${mode}:${cursorKey}`,
+    });
+    return withListed(shuffled ? { ...page, items: shuffleMetas(page.items) } : page);
+  }
+  // Each page resumes only at the place a walk stopped, so a read elsewhere in the folder leaves it be.
+  const found = walks.resume(cursorKey, startIndex);
+  const resumed = found && found.place.at === startIndex ? found : null;
+  const held = resumed?.place.state as MemberCursor | undefined;
 
   let sourceIndex = 0;
   let from = 0;
   let seen: Set<string>;
   let toSkip = 0;
-  if (held && held.nextIndex === startIndex) {
+  let failures = 0;
+  const added: string[] = [];
+  if (resumed && held) {
     sourceIndex = held.sourceIndex;
     from = held.sourceOffset;
-    seen = new Set(held.seen);
+    failures = held.failures ?? 0;
+    seen = resumed.seen;
   } else if (sources.length > 1) {
     seen = new Set<string>();
     toSkip = startIndex;
@@ -334,7 +420,7 @@ export async function boxSetMembers(
     let passed = 0;
     while (sourceIndex < sources.length) {
       const { catalog } = sources[sourceIndex];
-      const known = knownCatalogLength(userUUID, catalog, extrasOf(sources[sourceIndex]), tags, includeItemTypes ?? '');
+      const known = knownCatalogLength(userUUID, catalog, extrasOf(sources[sourceIndex]), tags, filterKey);
       if (known === undefined || passed + known > startIndex) break;
       passed += known;
       sourceIndex += 1;
@@ -344,19 +430,24 @@ export async function boxSetMembers(
 
   const collected: any[] = [];
   let nextIndex = startIndex;
+  let truncated = false;
 
   while (sourceIndex < sources.length && collected.length < limit) {
     const { catalog } = sources[sourceIndex];
+    if (catalogCannotServe(catalog, includeItemTypes)) {
+      sourceIndex += 1;
+      from = 0;
+      continue;
+    }
     const extras = extrasOf(sources[sourceIndex]);
-    const keep = includeTypesFilter(catalog.type, includeItemTypes);
+    const keep = includeTypesFilter(catalog.type, includeItemTypes, officialRatings, filters.years, filters.studios, filters.extra);
     const landscape = isLandscapeCatalog(config, catalog);
-    const page = await fetchWindow(userUUID, catalog, from, toSkip + limit - collected.length, extras, keep, tags, includeItemTypes ?? '')
-      .catch(() => ({ items: [] as any[], hasMore: false }));
+    const page = await fetchWindow(userUUID, catalog, from, toSkip + limit - collected.length, extras, keep, tags, filterKey)
+      .catch((): Window => ({ items: [], hasMore: false, failed: true }));
 
     const served: any[] = [];
     for (const meta of page.items) {
-      if (!meta?.id || seen.has(String(meta.id))) continue;
-      seen.add(String(meta.id));
+      if (!meta?.id || !firstSight(seen, meta, added)) continue;
       if (toSkip > 0) {
         toSkip -= 1;
         continue;
@@ -364,25 +455,176 @@ export async function boxSetMembers(
       served.push(meta);
     }
     for (const meta of servedOrder(served, page)) {
-      const item = metaToBaseItem(meta, catalog.type, serverId, parentId);
-      if (landscape) showLandscape([item]);
-      collected.push(item);
+      collected.push(memberItem(meta, catalog, serverId, parentId, landscape));
       nextIndex += 1;
     }
     from += page.items.length;
+    // A failed read is tried again on the next page, unless nothing has filled this one, which would end the client's paging.
+    if (page.failed) {
+      failures += 1;
+      if (collected.length > 0 && failures < FAILED_READS_BEFORE_SKIP) break;
+    } else {
+      failures = 0;
+    }
+    // A source its read budget cut short is read on from here on the next ask.
+    if (page.truncated) {
+      truncated = true;
+      break;
+    }
 
-    if (!page.hasMore || page.items.length === 0) {
+    if (page.failed || !page.hasMore || page.items.length === 0) {
       sourceIndex += 1;
       from = 0;
+      failures = 0;
     }
   }
 
   const more = sourceIndex < sources.length;
   if (more && collected.length > 0 && seen.size <= MEMBER_CURSOR_MAX_IDS) {
-    memberCursors.set(cursorKey, { nextIndex, sourceIndex, sourceOffset: from, seen });
-  } else {
-    memberCursors.delete(cursorKey);
+    walks.save(cursorKey, resumed, added, nextIndex, { sourceIndex, sourceOffset: from, failures });
   }
 
-  return { items: collected, hasMore: more };
+  return withListed({ items: shuffled ? shuffleMetas(collected) : collected, hasMore: more, ...(truncated ? { truncated: true } : {}) });
+}
+
+// Where a mixed walk stopped: each source's position, whose turn is next, and
+// for alternating how much of that source's page is still to come.
+interface MixCursor {
+  offsets: number[];
+  done: boolean[];
+  turn: number;
+  runLeft: number;
+  failures: number[];
+}
+
+/** Several sources taken in turn: one title each when interleaved, one page each when alternating. */
+async function mixedMembers(args: {
+  userUUID: string;
+  config: any;
+  serverId: string;
+  parentId: string;
+  sources: Array<{ source: SourceDraft; catalog: CatalogRef; genre: string | null }>;
+  mode: Exclude<MergeMode, 'sequential'>;
+  startIndex: number;
+  limit: number;
+  includeItemTypes?: string;
+  officialRatings?: string;
+  filters: MemberFilters;
+  tags: string[];
+  filterKey: string;
+  cursorKey: string;
+}): Promise<MembersPage> {
+  const { userUUID, config, serverId, parentId, sources, mode, startIndex, limit, includeItemTypes, officialRatings, filters, tags, filterKey, cursorKey } = args;
+  const count = sources.length;
+  const extrasOf = (i: number): Record<string, string> => (sources[i].genre ? { genre: sources[i].genre as string } : {});
+  const runLength = (i: number): number => knownPageLength(userUUID, sources[i].catalog, extrasOf(i), tags) ?? catalogPageSize();
+  const found = walks.resume(cursorKey, startIndex);
+  const at = found && found.place.at === startIndex ? found : null;
+  const resumed = at?.place.state as MixCursor | undefined;
+  const offsets = resumed ? [...resumed.offsets] : sources.map(() => 0);
+  const done = resumed ? [...resumed.done] : sources.map(({ catalog }) => catalogCannotServe(catalog, includeItemTypes));
+  const seen = at?.seen ?? new Set<string>();
+  const added: string[] = [];
+  let turn = resumed?.turn ?? 0;
+  // -1 starts a source's page, measured once its first window has been read.
+  let runLeft = resumed?.runLeft ?? -1;
+  // A window placed by count is rebuilt from the start, since repeats shift every later position.
+  let toSkip = resumed ? 0 : startIndex;
+
+  const buffers: any[][] = sources.map(() => []);
+  const ended = sources.map(() => false);
+  const landscapes = sources.map(({ catalog }) => isLandscapeCatalog(config, catalog));
+  const stalled = sources.map(() => false);
+  const cut = sources.map(() => false);
+  let paused = false;
+  const failures = resumed?.failures ? [...resumed.failures] : sources.map(() => 0);
+  const chunk = Math.max(10, Math.ceil((toSkip + limit) / count));
+  const randomized = new Set<number>();
+  const sourceOf: number[] = [];
+
+  // Positions count every title a source handed over, repeats too, so the next window starts where this one stopped.
+  const fill = async (i: number): Promise<void> => {
+    if (buffers[i].length || ended[i] || done[i]) return;
+    const { catalog } = sources[i];
+    const keep = includeTypesFilter(catalog.type, includeItemTypes, officialRatings, filters.years, filters.studios, filters.extra);
+    const size = mode === 'alternating' ? Math.max(chunk, runLeft > 0 ? runLeft : runLength(i)) : chunk;
+    // A filtered walk reads on from its nearest place before this one, so a source its budget cut short goes on from there.
+    const window = await fetchWindow(userUUID, catalog, offsets[i], size, extrasOf(i), keep, tags, filterKey)
+      .catch(() => null);
+    buffers[i] = window?.items ?? [];
+    // A read that failed keeps what it got and is read again from there on the next page, until it has failed too often.
+    if (!window || window.failed) {
+      failures[i] += 1;
+      stalled[i] = failures[i] < FAILED_READS_BEFORE_SKIP;
+      ended[i] = true;
+      return;
+    }
+    failures[i] = 0;
+    cut[i] = window.truncated === true;
+    if (window.randomize) randomized.add(i);
+    if (!window.hasMore) ended[i] = true;
+  };
+  // A source its read budget cut short holds the page there, as the titles it has yet to find come next.
+  const take = async (i: number): Promise<any | undefined> => {
+    if (!buffers[i].length && cut[i]) {
+      paused = true;
+      return undefined;
+    }
+    await fill(i);
+    if (!buffers[i].length) {
+      if (cut[i]) paused = true;
+      else done[i] = true;
+      return undefined;
+    }
+    offsets[i] += 1;
+    return buffers[i].shift();
+  };
+  if (mode === 'interleaved') await Promise.all(sources.map((_, i) => fill(i)));
+  const pass = () => {
+    turn = (turn + 1) % count;
+    runLeft = -1;
+  };
+
+  const collected: any[] = [];
+  let nextIndex = startIndex;
+  while (collected.length < limit && done.some((d) => !d)) {
+    const i = turn % count;
+    if (done[i]) {
+      pass();
+      continue;
+    }
+    const meta = await take(i);
+    if (paused) break;
+    if (meta === undefined) {
+      pass();
+      continue;
+    }
+    if (mode === 'interleaved') pass();
+    else {
+      if (runLeft < 0) runLeft = runLength(i);
+      runLeft -= 1;
+      if (runLeft <= 0) pass();
+    }
+    if (!meta?.id || !firstSight(seen, meta, added)) continue;
+    if (toSkip > 0) {
+      toSkip -= 1;
+      continue;
+    }
+    collected.push(memberItem(meta, sources[i].catalog, serverId, parentId, landscapes[i]));
+    sourceOf.push(i);
+    nextIndex += 1;
+  }
+  // A catalog that shuffles its own pages has its titles shuffled among the places they took.
+  const spots = collected.map((_, k) => k).filter((k) => randomized.has(sourceOf[k]));
+  const mixed = shuffleMetas(spots.map((k) => collected[k]));
+  spots.forEach((k, j) => {
+    collected[k] = mixed[j];
+  });
+
+  const finished = sources.map((_, i) => !stalled[i] && (done[i] || (ended[i] && buffers[i].length === 0)));
+  const more = finished.some((f) => !f);
+  if (more && collected.length > 0 && seen.size <= MEMBER_CURSOR_MAX_IDS) {
+    walks.save(cursorKey, at, added, nextIndex, { offsets, done: finished, turn, runLeft, failures });
+  }
+  return { items: collected, hasMore: more, ...(paused ? { truncated: true } : {}) };
 }

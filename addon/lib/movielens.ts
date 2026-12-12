@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 const { fetch, FormData }: any = require('undici');
 const { Blob }: any = require('node:buffer');
 const crypto: any = require('crypto');
@@ -23,6 +25,16 @@ class MovieLensAuthError extends Error {
   constructor(message?: string) {
     super(message);
     this.name = 'MovieLensAuthError';
+  }
+}
+
+/** MovieLens turned the whole import down over one row's IMDb id. */
+class MovieLensRowRefused extends Error {
+  imdbId: string;
+  constructor(imdbId: string, message: string) {
+    super(message);
+    this.name = 'MovieLensRowRefused';
+    this.imdbId = imdbId;
   }
 }
 
@@ -155,7 +167,6 @@ interface MovieLensUserMeta {
 async function getUserMeta(credId: string): Promise<MovieLensUserMeta> {
   const empty: MovieLensUserMeta = { groupTags: [], engineId: null, engineWeight: null, popWeight: null, numRatings: null };
   const res = await apiFetch(credId, 'users/me');
-  // return empty metadata on failure, to avoid breaking otherwise working catalogs.
   if (res.status !== 200) return empty;
   const json: any = await res.json();
   const prefs = json?.data?.preferences || {};
@@ -194,7 +205,10 @@ async function importImdbCsv(credId: string, csv: string): Promise<ImdbImportRes
   });
   const json: any = await res.json().catch(() => null);
   if (res.status !== 200 || json?.status !== 'success') {
-    throw new Error(`MovieLens imdb-import failed (status ${res.status}): ${json?.message || 'unknown error'}`);
+    const message = `MovieLens imdb-import failed (status ${res.status}): ${json?.message || 'unknown error'}`;
+    const refused = res.status === 400 && /imdbId\s+(\S+)\s+is not valid/i.exec(String(json?.message || ''));
+    if (refused) throw new MovieLensRowRefused(refused[1], message);
+    throw new Error(message);
   }
   return json.data;
 }
@@ -207,6 +221,7 @@ function imdbIdFromMovie(mlMovie: any): string | null {
 
 export {
   MovieLensAuthError,
+  MovieLensRowRefused,
   encryptSecret,
   decryptSecret,
   login,
@@ -224,6 +239,7 @@ export {
 };
 module.exports = {
   MovieLensAuthError,
+  MovieLensRowRefused,
   encryptSecret,
   decryptSecret,
   login,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { createHash } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { envInt } from '../../utils/envNumber';
@@ -5,11 +7,15 @@ import { envInt } from '../../utils/envNumber';
 const PACKED = 0xa1;
 const HASHED = 0xb2;
 const CODEC_VERSION = 1;
+// What a channel id keeps of its hash. A programme id holds its start in the rest.
+const CHANNEL_BYTES = 12;
+const CHANNEL_DIGITS = CHANNEL_BYTES * 2;
+const CHANNEL_TAIL = '0'.repeat(32 - CHANNEL_DIGITS);
 const NONE16 = 0xffff;
 const MAX48 = 2 ** 48 - 1;
 
 export type PackableKind = 'movie' | 'series' | 'season' | 'episode';
-export type HashedKind = 'view' | 'genre' | 'person' | 'studio' | 'collection' | 'boxset' | 'marker';
+export type HashedKind = 'view' | 'genre' | 'person' | 'studio' | 'collection' | 'boxset' | 'marker' | 'playlist' | 'playlists' | 'channel' | 'livetv';
 export type JellyfinKind = PackableKind | HashedKind;
 
 export type Descriptor =
@@ -18,13 +24,24 @@ export type Descriptor =
   | { k: 'episode'; t: string; i: string; s: number | null; e: number }
   | { k: 'view'; t: string; c: string }
   | { k: 'genre'; t: string; c: string; g: string }
-  | { k: 'studio'; n: string }
+  | { k: 'studio'; n: string; s?: 'tmdb-company' | 'tmdb-network' | 'tvdb' | 'mal'; x?: number }
   | { k: 'person'; n: string; s?: 'tmdb' | 'tvdb'; x?: number }
   /** A collection built in the configuration, and one folder tile inside it. */
   | { k: 'collection'; c: string }
   | { k: 'boxset'; c: string; f: string }
   /** The picker entry that resolves an item's versions when chosen. */
-  | { k: 'marker'; i: string };
+  | { k: 'marker'; i: string }
+  /** A user's playlist, and the folder that lists them. */
+  | { k: 'playlist'; p: string }
+  | { k: 'playlists' }
+  | { k: 'channel'; t: string; i: string }
+  | { k: 'livetv' };
+
+export interface ProgramRef {
+  t: string;
+  i: string;
+  at: number;
+}
 
 const KIND_CODES: Record<PackableKind, number> = {
   movie: 1,
@@ -255,13 +272,21 @@ export function canonicalDescriptor(d: Descriptor): string {
     case 'person':
       return d.s && d.x ? `person|${d.n}|${d.s}|${d.x}` : `person|${d.n}`;
     case 'studio':
-      return `studio|${d.n}`;
+      return d.s && d.x ? `studio|${d.n}|${d.s}|${d.x}` : `studio|${d.n}`;
     case 'collection':
       return `collection|${d.c}`;
     case 'boxset':
       return `boxset|${d.c}|${d.f}`;
     case 'marker':
       return `marker|${d.i}`;
+    case 'playlist':
+      return `playlist|${d.p}`;
+    case 'playlists':
+      return 'playlists';
+    case 'channel':
+      return `channel|${d.t}|${d.i}`;
+    case 'livetv':
+      return 'livetv';
   }
 }
 
@@ -302,9 +327,33 @@ export function hashJellyfinId(d: Descriptor): string {
   if (held) return held;
   const hash = createHash('md5').update(canonical).digest();
   hash[0] = HASHED;
+  if (d.k === 'channel') hash.fill(0, CHANNEL_BYTES);
   const id = hash.toString('hex');
   hashedIds.set(canonical, id);
   return id;
+}
+
+const PROGRAM = 0xc4;
+const PROGRAM_PREFIX = PROGRAM.toString(16);
+const HASHED_PREFIX = HASHED.toString(16);
+
+export function programIdOf(channelId: string, at: number): string | null {
+  if (!Number.isInteger(at) || at < 0 || at > 0xffffffff) return null;
+  return `${PROGRAM_PREFIX}${channelId.slice(2, CHANNEL_DIGITS)}${at.toString(16).padStart(8, '0')}`;
+}
+
+export function unpackProgramId(raw: string): { channel: string; at: number } | null {
+  const id = normaliseJellyfinId(raw);
+  if (!/^[0-9a-f]{32}$/.test(id) || !id.startsWith(PROGRAM_PREFIX)) return null;
+  return { channel: `${HASHED_PREFIX}${id.slice(2, CHANNEL_DIGITS)}${CHANNEL_TAIL}`, at: parseInt(id.slice(CHANNEL_DIGITS), 16) };
+}
+
+/** Whether an id is of a channel or a programme. */
+export function isLiveJellyfinId(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const id = normaliseJellyfinId(raw);
+  if (!/^[0-9a-f]{32}$/.test(id)) return false;
+  return id.startsWith(PROGRAM_PREFIX) || (id.startsWith(HASHED_PREFIX) && id.endsWith(CHANNEL_TAIL));
 }
 
 export function isHashedJellyfinId(id: string): boolean {

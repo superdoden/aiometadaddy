@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { LRUCache } from 'lru-cache';
 import { readsBySeason, seasonNumberingProfile, withEpisodeOrder } from '../utils/episodeOrder';
 import { applyContentRatingProjection, ratingLinkNames, stripRatingLinks } from '../utils/contentRating';
@@ -24,9 +26,9 @@ const {
   applyImdbRatingProjection,
   applyImdbRatingProjectionToList,
 }: any = require('./imdbRatingProjection');
-const { applyTrailerAddonProjection }: any = require('./trailerProjection');
 const { applyAnimeEpisodeDatesProjection }: any = require('./animeEpisodeDates');
 const { applyAnimeFillerProjection }: any = require('./animeFillerProjection');
+const { applyAddonTrailersProjection }: any = require('./trailerProjection');
 const {
   RELEASE_AVAILABILITY_FIELD,
   normalizeMetaReleaseAvailability,
@@ -81,12 +83,13 @@ function META_TTL() { return parseInt(process.env.META_TTL || String(7 * 24 * 60
 function CATALOG_TTL() { return parseInt(process.env.CATALOG_TTL || String(1 * 24 * 60 * 60), 10); }
 const JIKAN_API_TTL = 30 * 24 * 60 * 60;
 const STATIC_CATALOG_TTL = 30 * 24 * 60 * 60;
-const TVDB_API_TTL = 12 * 60 * 60;
-const TVMAZE_API_TTL = 12 * 60 * 60;
+function TVDB_API_TTL() { return parsePositiveIntEnv(process.env.TVDB_API_CACHE_TTL, 12 * 60 * 60, 60); }
+function TVMAZE_API_TTL() { return parsePositiveIntEnv(process.env.TVMAZE_API_CACHE_TTL, 12 * 60 * 60, 60); }
 const MDBLIST_GENRES_TTL = 30 * 24 * 60 * 60;
 const STREMTHRU_GENRES_TTL = 7 * 24 * 60 * 60;
 const LUMIERE_GENRES_TTL = 30 * 24 * 60 * 60;
 function ANILIST_CATALOG_TTL() { return parseInt(process.env.ANILIST_CATALOG_TTL || String(24 * 60 * 60), 10); }
+function AWAITING_IMDB_TTL() { return parsePositiveIntEnv(process.env.ANIME_LIST_UPDATE_INTERVAL_HOURS, 24) * 60 * 60; }
 
 
 const ERROR_TTL_STRATEGIES: Record<string, number> = {
@@ -421,7 +424,7 @@ function wasCachedAtNominalTtl(classifier: any, value: any, key: string): boolea
 function classifyResult(result: any, error: any = null, cacheKey: string | null = null): { type: string; ttl: number | null } {
   if (error) {
     const errorMessage = error.message?.toLowerCase() || '';
-    const errorCode = error.status || error.code;
+    const errorCode = error.status || error.response?.status || error.code;
 
     if (errorCode === 404 || errorMessage.includes('not found')) {
       return { type: 'NOT_FOUND', ttl: ERROR_TTL_STRATEGIES.NOT_FOUND };
@@ -462,8 +465,8 @@ function classifyResult(result: any, error: any = null, cacheKey: string | null 
     cacheKey.includes('stremthru-') ||
     cacheKey.includes('cinemeta-') ||
     cacheKey.includes('flixpatrol-') ||
-    cacheKey.includes('movielens-') ||
-    cacheKey.includes('lumiere-')
+    cacheKey.includes('lumiere-') ||
+    cacheKey.includes('movielens-')
   );
 
   if (isExternalApi) {
@@ -633,6 +636,7 @@ async function cacheWrapInternal(key: string, method: () => Promise<any>, ttl: n
     }
     return result;
   } catch (error: any) {
+    if (require('./searchSupersede').isSearchSuperseded(error)) throw error;
     cacheLogger.error(`Method failed for cache key ${versionedKey}:`, error);
       updateCacheHealth(versionedKey, 'error', false);
 
@@ -706,12 +710,12 @@ async function cacheWrapGlobal(key: string, method: () => Promise<any>, ttl: num
   // A refetch must not join a plain read already in flight, or it returns the
   // cached value it was meant to replace.
   const refetch = sourceList && sourceRefetchRequested();
-  const flightKey = refetch ? `refetch:${epochKey}` : epochKey;
+  const flightKey = refetch ? `refetch:${epochKey}` : options.accept ? `accept:${epochKey}` : epochKey;
   return singleFlight(flightKey, () => cacheWrapGlobalInternal(key, method, ttl, options, epochKey, refetch));
 }
 
 async function cacheWrapGlobalInternal(key: string, method: () => Promise<any>, ttl: number, options: any, versionedKey: string, refetch: boolean = false): Promise<any> {
-  const { enableErrorCaching = false, resultClassifier = classifyResult, maxRetries = SELF_HEALING_CONFIG.maxRetries } = options;
+  const { enableErrorCaching = false, resultClassifier = classifyResult, maxRetries = SELF_HEALING_CONFIG.maxRetries, accept } = options;
 
   let retries = 0;
 
@@ -736,10 +740,12 @@ async function cacheWrapGlobalInternal(key: string, method: () => Promise<any>, 
             globalCacheLogger.debug(`[Global-Cache] Cached error returned for ${truncateCacheKey(versionedKey)}`);
             updateCacheHealth(versionedKey, 'cached-error', true);
             return parsed;
-          } else {
+          } else if (!accept || accept(parsed)) {
             globalCacheLogger.debug(`⚡ [Global-Cache] HIT for ${truncateCacheKey(versionedKey)}`);
             updateCacheHealth(versionedKey, 'hit', true);
             return parsed;
+          } else {
+            globalCacheLogger.debug(`[Global-Cache] Refreshing ${truncateCacheKey(versionedKey)} cached in an older shape`);
           }
         } catch (parseError: any) {
           globalCacheLogger.warn(`Corrupted cache entry for ${versionedKey}, attempting self-healing`);
@@ -776,7 +782,8 @@ async function cacheWrapGlobalInternal(key: string, method: () => Promise<any>, 
     }
     return result;
   } catch (error: any) {
-    globalCacheLogger.error(`Method failed for cache key ${versionedKey}:`, error);
+    if (error?.code === 'TMDB_KEY_MISSING') globalCacheLogger.debug(`Method failed for cache key ${versionedKey}: ${error.message}`);
+    else globalCacheLogger.error(`Method failed for cache key ${versionedKey}:`, error);
       updateCacheHealth(versionedKey, 'error', false);
 
       if (enableErrorCaching) {
@@ -1277,7 +1284,7 @@ async function projectMetaForUser(meta: any, config: any, opts: { addonTrailers?
   if (!meta) return meta;
   normalizeMetaCredits(meta);
   applyTrailerStreamsProjection(meta);
-  if (opts.addonTrailers !== false) await applyTrailerAddonProjection(meta, config);
+  if (opts.addonTrailers !== false) await applyAddonTrailersProjection(meta, config);
   applyCastCountProjection(meta, config);
   applySeasonNumberingProjection(meta, config);
   applyBlurThumbProjection(meta, config);
@@ -1337,6 +1344,9 @@ const CATALOG_META_FIELDS = [
   'behaviorHints',
   'trailers',
   'collection',
+  'studios',
+  'networks',
+  '_studioRefs',
 ];
 
 function projectAppExtrasForCatalogCache(appExtras: any): any {
@@ -1557,7 +1567,8 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
   // the previous one's picks being served for the rest of the catalog TTL, which
   // reads as the setting having done nothing.
   if (idOnly.startsWith('recommendations.')) {
-    const { RECOMMENDATION_EPOCH, pickOrder, voteFloor }: any = require('../utils/recommendations/provider');
+    const { RECOMMENDATION_EPOCH, pickOrder, voteFloor, reasonLanguage }: any = require('../utils/recommendations/provider');
+    const language = reasonLanguage(config);
     catalogConfig.recommendations = {
       epoch: RECOMMENDATION_EPOCH,
       provider: config.recommendations?.provider || '',
@@ -1568,6 +1579,7 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
       sources: require('../utils/recommendations/history').resolveSources(config).choice,
       // Every setting that moves the picks has to move the page as well.
       webSearch: config.recommendations?.web_search === true,
+      ...(config.recommendations?.web_search_via ? { webSearchVia: config.recommendations.web_search_via } : {}),
       reasoningEffort: config.recommendations?.reasoning_effort || '',
       stalledWeight: config.recommendations?.stalled_weight || '',
       staleAfterDays: config.recommendations?.stale_after_days || '',
@@ -1579,6 +1591,7 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
       // simply unset still has to notice when the default itself moves.
       order: pickOrder(config, idOnly),
       minVotes: voteFloor(config, idOnly),
+      ...(language ? { reasonLanguage: language } : {}),
     };
   }
 
@@ -1707,6 +1720,7 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
     };
   }
   if (idOnly.startsWith('movielens.')) {
+    // All MovieLens pages (lists included) may be cached empty at the normal TTL.
     options = { ...options, resultClassifier: classifyResultAllowEmpty };
   }
   const existingOnHit = options.onHit;
@@ -1805,6 +1819,8 @@ async function cacheWrapSearch(userUUID: string, searchKey: string, method: () =
     aiModel: config.search?.ai_model || '',
     aiWebSearch: config.search?.ai_web_search || false,
     aiOpenrouterWebSearch: config.search?.ai_openrouter_web_search !== false,
+    // Only a configuration that chose an engine carries it, so every other one keeps the key it had.
+    ...(config.search?.ai_web_search_via ? { aiWebSearchVia: config.search.ai_web_search_via } : {}),
   };
 
   const searchConfigString = JSON.stringify(searchConfig);
@@ -1814,10 +1830,16 @@ async function cacheWrapSearch(userUUID: string, searchKey: string, method: () =
   cacheLogger.debug(`[Search] Key detail [sig:${searchSig}]`);
 
   const SEARCH_TTL = 12 * 60 * 60;
+  // A search that ran without its web search is kept as briefly as a temporary error, so the next one tries the web again.
+  const classify = options.resultClassifier || classifyResult;
+  const resultClassifier = (result: any, error: any, cacheKey: string | null) => (result?.webSearchFailed && !error
+    ? { type: 'WEB_SEARCH_FAILED', ttl: ERROR_TTL_STRATEGIES.TEMPORARY_ERROR }
+    : classify(result, error, cacheKey));
 
-  const result = await cacheWrap(key, async () => {
+  const { joinSearchFlight } = require('./searchSupersede');
+  const result = await joinSearchFlight(withEpoch(key), () => cacheWrap(key, async () => {
     return normalizeReleaseAvailabilityInPayload(await method());
-  }, SEARCH_TTL, options);
+  }, SEARCH_TTL, { ...options, resultClassifier }));
   normalizeReleaseAvailabilityInPayload(result);
   const projected = projectRatingsInPayload(result, config, false);
   await applyImdbRatingProjectionToList(projected?.metas);
@@ -1950,6 +1972,11 @@ async function writeMetaComponentsWithConfig({ config, metaId, result, ttl = MET
 
   const layout = buildMetaHashLayout({ config: withEpisodeOrder(config, meta._tvdbId), metaId, type, useShowPoster });
 
+  // Its id becomes the IMDb one once a mapping appears, so it must not outlive the next mapping refresh.
+  const awaitingImdb = !!meta._awaitingImdb;
+  delete meta._awaitingImdb;
+  if (awaitingImdb) ttl = Math.min(ttl, AWAITING_IMDB_TTL());
+
   normalizeMetaReleaseAvailability(meta);
 
   try {
@@ -2009,6 +2036,7 @@ async function writeMetaComponentsWithConfig({ config, metaId, result, ttl = MET
     tagline: meta.tagline,
     studios: meta.studios,
     networks: meta.networks,
+    _studioRefs: meta._studioRefs,
     countries: meta.countries,
     airDays: meta.airDays,
     airTime: meta.airTime,
@@ -2058,7 +2086,7 @@ async function writeMetaComponentsWithConfig({ config, metaId, result, ttl = MET
 
   try {
     const coldStore = require('./metaColdStore');
-    if (coldStore.isEnabled()) {
+    if (coldStore.isEnabled() && !awaitingImdb) {
       coldStore.writeThrough(meta, entries.map(({ legacyKey, componentData }) => ({ cacheKey: legacyKey, componentData })));
     }
   } catch (coldErr: any) {
@@ -2407,6 +2435,10 @@ const CATALOG_VIEW_SKIPPED = new Set([
   'addonName',
   'showDisabledCatalogs',
   'playbackReporting',
+  'jellyfinScrobbling',
+  'stremioScrobbling',
+  'stremioLibraryWatchlist',
+  'stremioScrobblingSince',
   'showRateMeButton',
 ]);
 const CATALOG_VIEW_SKIPPED_KEYS = new Set(['malTokenId', 'anilistTokenId', 'simklTokenId', 'traktTokenId', 'movieLensCredId', 'trakt', 'simkl', 'gemini', 'openrouter']);
@@ -2737,7 +2769,7 @@ function cacheWrapTvdbApi(key: string, method: () => Promise<any>): Promise<any>
     return classifyResult(result, error, keyForClassify);
   };
 
-  return cacheWrapGlobal(`tvdb-api:${key}`, method, TVDB_API_TTL, {
+  return cacheWrapGlobal(`tvdb-api:${key}`, method, TVDB_API_TTL(), {
     resultClassifier: tvdbResultClassifier,
     upstream: true
   });
@@ -2758,7 +2790,7 @@ function cacheWrapTvmazeApi(key: string, method: () => Promise<any>): Promise<an
     return classifyResult(result, error, keyForClassify);
   };
 
-  return cacheWrapGlobal(`tvmaze-api:${key}`, method, TVMAZE_API_TTL, {
+  return cacheWrapGlobal(`tvmaze-api:${key}`, method, TVMAZE_API_TTL(), {
     resultClassifier: tvmazeResultClassifier
   });
 }

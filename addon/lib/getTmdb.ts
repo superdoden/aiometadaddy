@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
+import { createHash } from 'crypto';
 import { fetch, Agent, ProxyAgent } from 'undici';
 import { socksDispatcher } from 'fetch-socks';
 import { scrapeSingleImdbResultByTitle, getMetaFromImdbIo } from './imdb';
@@ -6,7 +9,7 @@ import consola from 'consola';
 import { tmdbImageUrl, tmdbLogoSize, tmdbBackdropSize, tmdbPosterSize } from '../utils/tmdbImageSize';
 import nameToImdb from "name-to-imdb";
 import timingMetrics from './timing-metrics';
-import { cacheWrapGlobal, stableStringify } from './getCache';
+import { cacheWrapGlobal, classifyResult, stableStringify } from './getCache';
 import {
   normalizeTmdbExternalIdsForCache,
   normalizeTmdbGenreListForCache,
@@ -24,6 +27,7 @@ import {
   tmdbCacheNormalizers,
 } from './tmdbCacheNormalizers.js';
 import { LRUCache } from 'lru-cache';
+import { envInt } from '../utils/envNumber';
 import { UserConfig } from '../types/index';
 
 const TMDB_API_URL = 'https://api.themoviedb.org/3';
@@ -124,6 +128,27 @@ if (!dispatcher) {
     dispatcher = new Agent({ allowH2: false, connect: { timeout: 10000 }, ...KEEP_ALIVE });
     consola.debug('[TMDB] undici agent is enabled for direct connections.');
   }
+}
+
+function tmdbApiTtl(): number {
+  return envInt('TMDB_API_CACHE_TTL', 24 * 60 * 60, 60);
+}
+
+function tmdbNotFoundTtl(): number {
+  return envInt('TMDB_NOT_FOUND_CACHE_TTL', 6 * 60 * 60, 60);
+}
+
+const TMDB_NOT_FOUND = Object.freeze({ tmdbNotFound: true });
+
+const keepsNotFound = {
+  resultClassifier: (result: any, error: any, key: string | null) =>
+    result?.tmdbNotFound === true ? { type: 'EMPTY_RESULT', ttl: tmdbNotFoundTtl() } : classifyResult(result, error, key),
+};
+
+/** A TMDB read kept in the global cache. A 404 is kept too, for a shorter while, so a missing title or season is not asked for on every request; it reads as null. */
+async function cachedTmdb(key: string, fetch: () => Promise<any>, ttl: number): Promise<any> {
+  const found = await cacheWrapGlobal(key, async () => (await fetch()) ?? TMDB_NOT_FOUND, ttl, keepsNotFound);
+  return found?.tmdbNotFound === true ? null : found;
 }
 
 const scrapedImdbIdCache = new LRUCache<string, string>({
@@ -410,10 +435,23 @@ async function getAccountDetails(sessionId: string, apiKey: string) {
     accountDetailsInflight.set(cacheKey, request);
     return request;
 }
+function effectiveApiKey(config: UserConfig | null | undefined): string | undefined {
+    return config?.apiKeys?.tmdb || process.env.TMDB_API_KEY || process.env.TMDB_API || process.env.BUILT_IN_TMDB_API_KEY || undefined;
+}
+
 function getApiKey(config: UserConfig = {} as UserConfig): string {
-    const key = config?.apiKeys?.tmdb || process.env.TMDB_API_KEY || process.env.TMDB_API || process.env.BUILT_IN_TMDB_API_KEY;
-    if (!key) throw new Error("TMDB API key not found in config or environment.");
+    const key = effectiveApiKey(config);
+    if (!key) throw Object.assign(new Error("TMDB API key not found in config or environment."), { code: 'TMDB_KEY_MISSING' });
     return key;
+}
+
+export function hasTmdbKey(config: UserConfig = {} as UserConfig): boolean {
+  return !!effectiveApiKey(config);
+}
+
+export function tmdbKeyId(config: UserConfig = {} as UserConfig): string {
+  const key = effectiveApiKey(config);
+  return key ? createHash('sha256').update(key).digest('hex').slice(0, 16) : '';
 }
 
 function normalizeCommaListParam(value: any): string {
@@ -471,18 +509,18 @@ export async function movieInfo(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
   const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
   const cacheKey = `tmdb:movie:detail:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`;
-  return cacheWrapGlobal(cacheKey, () =>
+  return cachedTmdb(cacheKey, () =>
     makeTmdbRequest(`/movie/${id}`, getApiKey(config), normalizedQueryParams, 'GET', null, config),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 export async function tvInfo(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
   const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
   const cacheKey = `tmdb:tv:detail:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`;
-  return cacheWrapGlobal(cacheKey, () =>
+  return cachedTmdb(cacheKey, () =>
     makeTmdbRequest(`/tv/${id}`, getApiKey(config), normalizedQueryParams, 'GET', null, config),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -490,10 +528,10 @@ export async function movieRecommendations(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
   const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
   const cacheKey = `tmdb:movie:recommendations:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`;
-  return cacheWrapGlobal(cacheKey, () =>
+  return cachedTmdb(cacheKey, () =>
     makeTmdbRequest(`/movie/${id}/recommendations`, getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbRecommendationsForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -501,36 +539,43 @@ export async function tvRecommendations(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
   const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
   const cacheKey = `tmdb:tv:recommendations:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`;
-  return cacheWrapGlobal(cacheKey, () =>
+  return cachedTmdb(cacheKey, () =>
     makeTmdbRequest(`/tv/${id}/recommendations`, getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbRecommendationsForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
 export async function movieReleaseDates(id: string, config: UserConfig) {
-  return cacheWrapGlobal(`tmdb:movie:release_dates:${id}`, () =>
+  return cachedTmdb(`tmdb:movie:release_dates:${id}`, () =>
     makeTmdbRequest(`/movie/${id}/release_dates`, getApiKey(config), {}, 'GET', null, config),
     7 * 24 * 60 * 60
   );
 }
 
 export async function tvContentRatings(id: string, config: UserConfig) {
-  return cacheWrapGlobal(`tmdb:tv:content_ratings:${id}`, () =>
+  return cachedTmdb(`tmdb:tv:content_ratings:${id}`, () =>
     makeTmdbRequest(`/tv/${id}/content_ratings`, getApiKey(config), {}, 'GET', null, config),
     7 * 24 * 60 * 60
   );
 }
 
+export async function networkInfo(id: string | number, config: UserConfig) {
+  return cacheWrapGlobal(`tmdb:network:${id}`, () =>
+    makeTmdbRequest(`/network/${id}`, getApiKey(config), {}, 'GET', null, config),
+    30 * 24 * 60 * 60
+  );
+}
+
 export async function movieKeywords(id: string, config: UserConfig) {
-  return cacheWrapGlobal(`tmdb:movie:keywords:${id}`, () =>
+  return cachedTmdb(`tmdb:movie:keywords:${id}`, () =>
     makeTmdbRequest(`/movie/${id}/keywords`, getApiKey(config), {}, 'GET', null, config),
     7 * 24 * 60 * 60
   );
 }
 
 export async function tvKeywords(id: string, config: UserConfig) {
-  return cacheWrapGlobal(`tmdb:tv:keywords:${id}`, () =>
+  return cachedTmdb(`tmdb:tv:keywords:${id}`, () =>
     makeTmdbRequest(`/tv/${id}/keywords`, getApiKey(config), {}, 'GET', null, config),
     7 * 24 * 60 * 60
   );
@@ -559,7 +604,7 @@ export async function movieExternalIds(id: string, config: UserConfig) {
   const found = await cacheWrapGlobal(`tmdb:movie:external_ids:${id}`, () =>
     makeTmdbRequest(`/movie/${id}/external_ids`, getApiKey(config), {}, 'GET', null, config)
       .then((ids: any) => (ids ? normalizeTmdbExternalIdsForCache(ids) : EXTERNAL_IDS_NOT_FOUND)),
-    24 * 60 * 60 // 24 hours
+    tmdbApiTtl()
   );
   return found?.status === EXTERNAL_IDS_NOT_FOUND.status ? null : found;
 }
@@ -568,19 +613,27 @@ export async function tvExternalIds(id: string, config: UserConfig) {
   const found = await cacheWrapGlobal(`tmdb:tv:external_ids:${id}`, () =>
     makeTmdbRequest(`/tv/${id}/external_ids`, getApiKey(config), {}, 'GET', null, config)
       .then((ids: any) => (ids ? normalizeTmdbExternalIdsForCache(ids) : EXTERNAL_IDS_NOT_FOUND)),
-    24 * 60 * 60 // 24 hours
+    tmdbApiTtl()
   );
   return found?.status === EXTERNAL_IDS_NOT_FOUND.status ? null : found;
 }
 
 export async function movieCredits(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
-  return makeTmdbRequest(`/movie/${id}/credits`, getApiKey(config), queryParams, 'GET', null, config);
+  const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
+  return cachedTmdb(`tmdb:movie:credits:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`, () =>
+    makeTmdbRequest(`/movie/${id}/credits`, getApiKey(config), normalizedQueryParams, 'GET', null, config),
+    tmdbApiTtl()
+  );
 }
 
 export async function tvCredits(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
-  return makeTmdbRequest(`/tv/${id}/credits`, getApiKey(config), queryParams, 'GET', null, config);
+  const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
+  return cachedTmdb(`tmdb:tv:credits:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`, () =>
+    makeTmdbRequest(`/tv/${id}/credits`, getApiKey(config), normalizedQueryParams, 'GET', null, config),
+    tmdbApiTtl()
+  );
 }
 
 export async function searchMovie(params: any, config: UserConfig) {
@@ -617,7 +670,7 @@ export async function searchPerson(params: any, config: UserConfig) {
   return cacheWrapGlobal(cacheKey, () =>
     makeTmdbRequest('/search/person', getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbPersonSearchForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -628,7 +681,7 @@ export async function personInfo(params: any, config: UserConfig) {
   return cacheWrapGlobal(cacheKey, () =>
     makeTmdbRequest(`/person/${id}`, getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbPersonForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -639,7 +692,7 @@ export async function personMovieCredits(params: any, config: UserConfig) {
   return cacheWrapGlobal(cacheKey, () =>
     makeTmdbRequest(`/person/${id}/movie_credits`, getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbPersonCreditsForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -650,7 +703,7 @@ export async function personTvCredits(params: any, config: UserConfig) {
   return cacheWrapGlobal(cacheKey, () =>
     makeTmdbRequest(`/person/${id}/tv_credits`, getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbPersonCreditsForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -664,7 +717,7 @@ export async function collectionInfo(params: any, config: UserConfig) {
   const cacheKey = `tmdb:collection:detail:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`;
   return cacheWrapGlobal(cacheKey, () =>
     makeTmdbRequest(`/collection/${id}`, getApiKey(config), normalizedQueryParams, 'GET', null, config),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -678,6 +731,10 @@ export async function discoverMovie(params: any, config: UserConfig) {
 
 export async function discoverTv(params: any, config: UserConfig) {
   return makeTmdbRequest('/discover/tv', getApiKey(config), params, 'GET', null, config);
+}
+
+export async function searchCompany(params: any, config: UserConfig) {
+  return makeTmdbRequest('/search/company', getApiKey(config), params, 'GET', null, config);
 }
 
 export async function genreMovieList(params: any, config: UserConfig) {
@@ -852,7 +909,7 @@ export async function getMovieWatchProviders(params: any, config: UserConfig) {
   const data = await cacheWrapGlobal(cacheKey, () =>
     makeTmdbRequest(`/movie/${id}/watch/providers`, getApiKey(config), queryParams, 'GET', null, config),
 
-    24 * 60 * 60 
+    tmdbApiTtl()
   );
   if (data?.results) {
     const country = config.language?.split('-')[1] || 'US';
@@ -912,10 +969,10 @@ export async function getTmdbImages(mediaType: string, tmdbId: string, config: U
   try {
     const endpoint = `/${mediaType}/${tmdbId}/images`;
     // This makes ONE network request.
-    return cacheWrapGlobal(`tmdb:${mediaType}:images:${tmdbId}`, () =>
+    return cachedTmdb(`tmdb:${mediaType}:images:${tmdbId}`, () =>
       makeTmdbRequest(endpoint, getApiKey(config), {}, 'GET', null, config)
         .then(normalizeTmdbImagesForCache),
-      24 * 60 * 60 
+      tmdbApiTtl()
     ) || { posters: [], backdrops: [], logos: [] };
   } catch (error: any) {
     consola.warn(`[TMDB] Failed to get images for ${mediaType} ${tmdbId}:`, error.message);
@@ -929,7 +986,7 @@ export async function getTvWatchProviders(params: any, config: UserConfig) {
   const data = await cacheWrapGlobal(cacheKey, () =>
     makeTmdbRequest(`/tv/${id}/watch/providers`, getApiKey(config), queryParams, 'GET', null, config),
 
-    24 * 60 * 60 
+    tmdbApiTtl()
   );
   if (data?.results) {
     const country = config.language?.split('-')[1] || 'US';
@@ -974,8 +1031,7 @@ export async function getTmdbMoviePoster(tmdbId: string, config: UserConfig) {
   if (!tmdbId) return null;
   
   try {
-    const apiKey = getApiKey(config);
-    const images = await makeTmdbRequest(`/movie/${tmdbId}/images`, apiKey, {}, 'GET', null, config);
+    const images = await getTmdbImages('movie', tmdbId, config);
     
     if (images && images.posters && images.posters.length > 0) {
       const poster = selectTmdbImageByLang(images.posters, config);
@@ -995,8 +1051,7 @@ export async function getTmdbSeriesPoster(tmdbId: string, config: UserConfig) {
   if (!tmdbId) return null;
   
   try {
-    const apiKey = getApiKey(config);
-    const images = await makeTmdbRequest(`/tv/${tmdbId}/images`, apiKey, {}, 'GET', null, config);
+    const images = await getTmdbImages('tv', tmdbId, config);
     
     if (images && images.posters && images.posters.length > 0) {
       const poster = selectTmdbImageByLang(images.posters, config);
@@ -1016,8 +1071,7 @@ export async function getTmdbMovieBackground(tmdbId: string, config: UserConfig)
   if (!tmdbId) return null;
   
   try {
-    const apiKey = getApiKey(config);
-    const images = await makeTmdbRequest(`/movie/${tmdbId}/images`, apiKey, {}, 'GET', null, config);
+    const images = await getTmdbImages('movie', tmdbId, config);
     
     if (images && images.backdrops && images.backdrops.length > 0) {
       const backdrop = selectTmdbImageByLang(images.backdrops, config);
@@ -1037,8 +1091,7 @@ export async function getTmdbSeriesBackground(tmdbId: string, config: UserConfig
   if (!tmdbId) return null;
   
   try {
-    const apiKey = getApiKey(config);
-    const images = await makeTmdbRequest(`/tv/${tmdbId}/images`, apiKey, {}, 'GET', null, config);
+    const images = await getTmdbImages('tv', tmdbId, config);
     
     if (images && images.backdrops && images.backdrops.length > 0) {
       const backdrop = selectTmdbImageByLang(images.backdrops, config);
@@ -1058,8 +1111,7 @@ export async function getTmdbMovieLogo(tmdbId: string, config: UserConfig) {
   if (!tmdbId) return null;
   
   try {
-    const apiKey = getApiKey(config);
-    const images = await makeTmdbRequest(`/movie/${tmdbId}/images`, apiKey, {}, 'GET', null, config);
+    const images = await getTmdbImages('movie', tmdbId, config);
     
     if (images && images.logos && images.logos.length > 0) {
       const logo = selectTmdbImageByLang(images.logos, config);
@@ -1079,8 +1131,7 @@ export async function getTmdbSeriesLogo(tmdbId: string, config: UserConfig) {
   if (!tmdbId) return null;
 
   try {
-    const apiKey = getApiKey(config);
-    const images = await makeTmdbRequest(`/tv/${tmdbId}/images`, apiKey, {}, 'GET', null, config);
+    const images = await getTmdbImages('tv', tmdbId, config);
 
     if (images && images.logos && images.logos.length > 0) {
       const logo = selectTmdbImageByLang(images.logos, config);
@@ -1104,10 +1155,10 @@ export async function seasonInfo(params: any, config: UserConfig) {
   const { id, season_number, ...queryParams } = params;
   const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
   const cacheKey = `tmdb:tv:season:${id}:${season_number}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`;
-  return cacheWrapGlobal(cacheKey, () =>
+  return cachedTmdb(cacheKey, () =>
     makeTmdbRequest(`/tv/${id}/season/${season_number}`, getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbSeasonForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -1115,10 +1166,10 @@ export async function movieImages(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
   const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
   const cacheKey = `tmdb:movie:images:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`;
-  return cacheWrapGlobal(cacheKey, () =>
+  return cachedTmdb(cacheKey, () =>
     makeTmdbRequest(`/movie/${id}/images`, getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbImagesForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
@@ -1126,15 +1177,17 @@ export async function tvImages(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
   const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
   const cacheKey = `tmdb:tv:images:${id}${getTmdbQueryCacheSuffix(normalizedQueryParams)}`;
-  return cacheWrapGlobal(cacheKey, () =>
+  return cachedTmdb(cacheKey, () =>
     makeTmdbRequest(`/tv/${id}/images`, getApiKey(config), normalizedQueryParams, 'GET', null, config)
       .then(normalizeTmdbImagesForCache),
-    24 * 60 * 60
+    tmdbApiTtl()
   );
 }
 
 module.exports = {
-  makeTmdbRequest, 
+  hasTmdbKey,
+  tmdbKeyId,
+  makeTmdbRequest,
   movieRecommendations,
   tvRecommendations,
   movieInfo,
@@ -1150,6 +1203,7 @@ module.exports = {
   primaryTranslations,
   discoverMovie,
   discoverTv,
+  searchCompany,
   collectionInfo,
   searchCollection,
   seasonInfo,
@@ -1182,6 +1236,7 @@ module.exports = {
   getTranslations,
   movieReleaseDates,
   tvContentRatings,
+  networkInfo,
   movieKeywords,
   tvKeywords,
   keywordNamesOf,

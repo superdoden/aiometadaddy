@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import consola from 'consola';
 import type { AICatalogOutput, ValidationResult } from './ai-catalog-schema';
 import {
@@ -16,7 +18,7 @@ import {
 } from './ai-catalog-schema';
 import {
   TMDB_DISCOVER_DATE_TOKEN_PREFIX,
-  RELATIVE_DATE_PRESET_KEYS,
+  isRelativeDatePreset,
   TMDB_DYNAMIC_DATE_FIELDS,
   parseDateToken,
 } from '../lib/tmdbDiscoverDateTokens';
@@ -804,7 +806,7 @@ function applyTmdbDatePresets(catalog: AICatalogOutput, diagnostics: string[]): 
   for (const [presetKey, fieldPrefix] of presetFields) {
     const preset = typeof params[presetKey] === 'string' ? params[presetKey].trim().toLowerCase() : '';
     if (!preset) continue;
-    if (!RELATIVE_DATE_PRESET_KEYS.has(preset)) {
+    if (!isRelativeDatePreset(preset)) {
       diagnostics.push(`Removed unknown TMDB ${presetKey} for "${catalog.name}": ${preset}`);
       continue;
     }
@@ -816,7 +818,7 @@ function applyTmdbDatePresets(catalog: AICatalogOutput, diagnostics: string[]): 
 
   for (const field of TMDB_DYNAMIC_DATE_FIELDS) {
     const value = typeof params[field] === 'string' ? params[field].trim().toLowerCase() : '';
-    if (RELATIVE_DATE_PRESET_KEYS.has(value)) {
+    if (isRelativeDatePreset(value)) {
       params[field] = tmdbDateToken(value, field.endsWith('.gte') ? 'from' : 'to');
     }
   }
@@ -837,9 +839,11 @@ function applyTmdbReleaseFilters(catalog: AICatalogOutput, options: NormalizeCat
     params.with_release_type = TMDB_RELEASED_MOVIE_TYPES;
     params['release_date.lte'] = tmdbDateToken('today', 'to');
   } else if (params.with_release_type !== undefined) {
+    // The dates are those releases' own, whenever the film first came out.
     for (const suffix of ['.gte', '.lte']) {
       if (params[`release_date${suffix}`] === undefined && params[`primary_release_date${suffix}`] !== undefined) {
         params[`release_date${suffix}`] = params[`primary_release_date${suffix}`];
+        delete params[`primary_release_date${suffix}`];
       }
     }
     if (params['release_date.lte'] === undefined) params['release_date.lte'] = tmdbDateToken('today', 'to');

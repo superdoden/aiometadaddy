@@ -1,4 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import type { BuilderEntry, CatalogRowOptions } from '@shared/types';
+import type { MergeMode } from '@shared/mergeModes';
 
 export type TagColorKey =
   | 'blue' | 'green' | 'red' | 'violet' | 'amber' | 'cyan'
@@ -39,6 +42,14 @@ export type SkipProvider = 'publicmetadb' | 'aniskip' | 'introdb';
 /** Providers in the order they are asked; a list leaves out the ones switched off. */
 export type SkipSource = 'auto' | 'off' | SkipProvider | SkipProvider[];
 
+/** The Live TV groups picked for a user, from one playback addon. */
+export interface LiveTvPick {
+  addon: string;
+  groups: string[];
+  /** Whether nothing else can be reached, and whether the user had a rating when that was chosen. */
+  only?: { on: boolean; rated: boolean };
+}
+
 /** A user on the Jellyfin sign-in screen, made of the profile tags it picks. */
 export interface JellyfinUser {
   id: string;
@@ -47,14 +58,19 @@ export interface JellyfinUser {
   avatar?: string;
   /** Catalogs carrying any of these are in; none means every catalog. */
   tags: string[];
+  /** Catalogs and collections carrying any of these are left out, whatever else they carry. */
+  hiddenTags?: string[];
   /** Whether this user is the same person as the account, sharing its watch history and trackers. */
   trackers?: boolean;
   /** Absent follows the main user. */
   trackerSource?: 'auto' | 'off' | 'mdblist' | 'trakt' | 'simkl' | 'publicmetadb' | 'anilist' | 'mal';
   skipSource?: SkipSource;
+  /** A play stopped in the end credits counts as watched. */
+  creditsWatched?: boolean;
   watchlistServices?: string[];
   /** Overrides the configuration's stream addon for this user. */
   streamUrl?: string;
+  liveTv?: LiveTvPick;
   /** Accounts this card holds for itself, when it isn't `trackers`. */
   accounts?: JellyfinUserAccounts;
   /** Extra names AIOStreams handoff events may address this user by. */
@@ -75,7 +91,7 @@ export interface CatalogConfig {
   genres?: string[]; // Optional genres array for catalogs that support genre filtering
   manifestData?: any; // Store original manifest data for advanced features like skip support
   // MDBList, Trakt, and AniList sorting options
-  sort?: 'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerbert' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default' | 'MEDIA_ID' | 'SCORE' | 'STATUS' | 'PROGRESS' | 'PROGRESS_VOLUMES' | 'REPEAT' | 'PRIORITY' | 'STARTED_ON' | 'FINISHED_ON' | 'ADDED_TIME' | 'UPDATED_TIME' | 'MEDIA_TITLE_ROMAJI' | 'MEDIA_TITLE_ENGLISH' | 'MEDIA_TITLE_NATIVE' | 'MEDIA_POPULARITY' | 'popularity' | 'percentage' | 'votes' | 'my_rating' | 'watched' | 'collected' | 'tmdb_rating' | 'rt_tomatometer' | 'rt_audience' | 'metascore' | 'tmdb_votes' | 'popularity' | 'release_date' | 'vote_average';
+  sort?: 'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerebert' | 'sort_title' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default' | 'MEDIA_ID' | 'SCORE' | 'STATUS' | 'PROGRESS' | 'PROGRESS_VOLUMES' | 'REPEAT' | 'PRIORITY' | 'STARTED_ON' | 'FINISHED_ON' | 'ADDED_TIME' | 'UPDATED_TIME' | 'MEDIA_TITLE_ROMAJI' | 'MEDIA_TITLE_ENGLISH' | 'MEDIA_TITLE_NATIVE' | 'MEDIA_POPULARITY' | 'popularity' | 'percentage' | 'votes' | 'my_rating' | 'watched' | 'collected' | 'tmdb_rating' | 'rt_tomatometer' | 'rt_audience' | 'metascore' | 'tmdb_votes' | 'popularity' | 'release_date' | 'vote_average';
   order?: 'asc' | 'desc';
   // Trakt sorting direction
   sortDirection?: 'asc' | 'desc';
@@ -157,8 +173,12 @@ export interface CatalogConfig {
       catalogType: string;     // source catalog type at merge time
       originalEnabled: boolean;
       originalShowInHome: boolean;
+      /** Shown in place of the source's own name when the merge filters by source. */
+      label?: string;
     }>;
-    mergeMode?: 'interleaved' | 'sequential' | 'alternating';
+    mergeMode?: MergeMode;
+    /** The merge's one filter lists its sources instead of genres. */
+    filterBySource?: boolean;
     // MovieLens-specific metadata
     sortBy?: string;
     sortDirection?: string;
@@ -224,6 +244,29 @@ export interface ManagerAccount {
   lastSyncedAt?: string;
 }
 
+export type NotificationEvent = 'started' | 'paused' | 'resumed' | 'finished' | 'stopped' | 'marked' | 'unmarked' | 'episode';
+export type NotificationKind = 'discord' | 'homeassistant' | 'json' | 'voicemonkey';
+
+export interface NotificationLink {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kind: NotificationKind;
+  url?: string;
+  secret?: string;
+  voiceMonkey?: {
+    token: string;
+    mode: 'trigger' | 'announce';
+    startDevice?: string;
+    stopDevice?: string;
+    speaker?: string;
+  };
+  /** Person keys ('main' or a household person's id); empty means everyone. */
+  people: string[];
+  events: NotificationEvent[];
+  createdAt?: number;
+}
+
 export interface AppConfig {
   language: string;
   addonName: string;
@@ -265,6 +308,10 @@ export interface AppConfig {
   };
   tvdbSeasonType: string;
   animeEpisodeDates?: 'provider' | 'earliest' | 'dub';
+  /** Where trailers come from: the metadata provider ('default', also when absent) or a trailer addon */
+  trailerProvider?: 'default' | 'addon';
+  /** Manifest URL of the trailer addon; its own options travel in the URL */
+  trailerAddonUrl?: string;
   tvdbEpisodeOrders?: Record<string, string>;
   tvdbNormalizeYearSeasons?: boolean;
   tvdbShowSeasonNumbering?: Record<string, 'years' | 'sequential'>;
@@ -296,6 +343,8 @@ export interface AppConfig {
     movieLensCredId?: string;
     publicmetadb?: string;
     customDescriptionBlurb?: string;
+    /** A key for a web search engine's hosted API, under the engine's id. */
+    [engine: string]: string | undefined;
   };
   /**
    * Legacy single-account manager credentials, keyed by manager id, with the API key
@@ -310,8 +359,6 @@ export interface AppConfig {
   managerAccounts?: ManagerAccount[];
   /** Poster rating provider: 'none' to disable rating posters, 'rpdb' for RatingPosterDB, 'top' for Top Poster API, or 'custom' for custom URL patterns */
   posterRatingProvider?: 'none' | 'rpdb' | 'top' | 'custom';
-  trailerProvider?: 'default' | 'addon';
-  trailerAddonUrl?: string;
   usePosterProxy: boolean;
   mdblistWatchTracking: boolean;
   anilistWatchTracking: boolean;
@@ -358,6 +405,8 @@ export interface AppConfig {
     profiles?: Record<string, { sources?: 'same' | 'simkl' | 'mdblist' | 'both' | 'local' }>;
     /** Gemini google_search grounding, or the OpenRouter :online suffix. Off unless set. */
     web_search?: boolean;
+    /** A web search engine here (an id from /api/config) instead of the provider's own search. */
+    web_search_via?: string;
     /**
      * How much thinking the model may spend before it answers. Billed and
      * counted against the same reply budget as the answer, so a high setting
@@ -418,6 +467,8 @@ export interface AppConfig {
     ai_web_search?: boolean;
     // OpenRouter :online suffix. On unless set to false.
     ai_openrouter_web_search?: boolean;
+    // A web search engine here (an id from /api/config) instead of the provider's own search.
+    ai_web_search_via?: string;
     // Optional keyword that must prefix a query for AI search to run. Blank = always run.
     // Only affects the AI catalog; regular search catalogs always see the original query.
     ai_trigger_keyword?: string;
@@ -448,18 +499,36 @@ export interface AppConfig {
   showDisabledCatalogs?: boolean;
   tags?: TagDef[];
   catalogModeOnly?: boolean;
-  hideStremioCatalogs?: boolean;
   collectionCatalogs?: boolean;
+  /** Leave Stremio-only catalogs (such as Calendar videos) out of the manifest. */
+  hideStremioCatalogs?: boolean;
   /** Install URL of a stream addon the Jellyfin server delegates playback to. */
   jellyfinStreamUrl?: string;
   jellyfinResolveOnOpen?: boolean;
   jellyfinUpcomingMode?: 'airing';
+  /** Films in Upcoming and the calendar are dated by their first home release. Release date when unset. */
+  jellyfinFilmDates?: 'home';
   /** Where a title's similar titles come from. TMDB when unset. */
   jellyfinSimilarSource?: 'simkl';
   jellyfinLatestRows?: boolean;
   jellyfinMarkUnaired?: boolean;
+  /** SyncPlay lists the release another member is playing first. On when unset. */
+  jellyfinMatchReleases?: boolean;
   /** Playback is reported by the client, so the subtitle trigger is not used. */
   playbackReporting?: boolean;
+  /** Jellyfin plays reach the trackers under playback reporting. On when unset. */
+  jellyfinScrobbling?: boolean;
+  /** Stremio player and library events are received under playback reporting. */
+  stremioScrobbling?: boolean;
+  stremioLibraryWatchlist?: boolean;
+  /** When the Stremio switch was last turned on, to tell whether the installed manifest predates it. */
+  stremioScrobblingSince?: number;
+  /** Plays sent by the user's own Plex, Jellyfin or Emby server to its webhook link. */
+  mediaServerScrobbling?: boolean;
+  /** The secret part of that link; a new one stops the old link. */
+  mediaServerWebhookKey?: string;
+  /** Where plays, marks and new episodes are sent: Discord, Alexa through Voice Monkey, or any JSON receiver. */
+  notificationLinks?: NotificationLink[];
   /** Password a Jellyfin client signs in with, for accounts that have no configuration password. */
   jellyfinAppPassword?: string;
   /** Tracker the Jellyfin resume shelf reads from. `auto` picks a capable one. */
@@ -469,9 +538,12 @@ export interface AppConfig {
   jellyfinUserAvatar?: string;
   /** The main user's PIN: 4 to 12 digits as typed, or the hash the server saved it as. */
   jellyfinUserPin?: string;
+  jellyfinUserLiveTv?: LiveTvPick;
   jellyfinUserTags?: string[];
+  jellyfinUserHiddenTags?: string[];
   jellyfinUserHandoffNames?: string[];
   jellyfinSkipSource?: SkipSource;
+  jellyfinCreditsWatched?: boolean;
   jellyfinWatchlistServices?: string[];
   jellyfinUsers?: JellyfinUser[];
   customPosterUrlPattern?: string;

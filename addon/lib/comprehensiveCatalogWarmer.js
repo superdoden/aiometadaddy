@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 require('dotenv').config();
 const {
   cacheWrapCatalog,
@@ -24,8 +26,8 @@ const { runWithRequestContext } = require('./logBuffer.js');
 const posterCacheConfig = require('./posterCache/config.js');
 const { collectWarmupTargets, extractIdsFromWarmerMeta } = require('./warmupTargets.js');
 const imageWarmQueue = require('./posterCache/warmQueue.js');
-const { warmTrailerAddon } = require('./trailerProjection');
-const { isEndOfList } = require('./catalogPagination');
+const { isEndOfList, listedTotalOf } = require('./catalogPagination');
+const { usesTrailerAddon, queueTrailerWarm, trailerWarmStats, resetTrailerWarm } = require('./trailerProjection');
 
 function pinnedCollectionTasks(config, enabledCatalogs) {
   const tasks = new Map();
@@ -383,15 +385,23 @@ class ComprehensiveCatalogWarmer {
   projectCatalogResult(result) {
     const projected = projectCatalogPayloadForCache(result);
     if (isEndOfList(result?.metas) && projected && typeof projected === 'object') projected.endOfList = true;
+    // The page is cached as JSON, which would drop the count the source attached to the array.
+    const listed = listedTotalOf(result?.metas);
+    if (listed !== undefined && projected && typeof projected === 'object') projected.listed = listed;
     return projected;
   }
 
-  async warmTrailers(metas, config, catalogId) {
-    if (config.trailerProvider !== 'addon') return;
+  // A config that takes trailers from an addon has that addon's answers kept
+  // warm too, so its catalog pages need not wait on it. The titles are queued
+  // and asked in the background, so a slow addon never holds up the catalogs.
+  async warmTrailers(metas, config, uuid) {
+    if (!usesTrailerAddon(config)) return;
     try {
-      await warmTrailerAddon(metas, config, this.config.intervalHours * 60 * 60);
+      const nextRunAt = Date.now() + this.config.intervalHours * 60 * 60 * 1000;
+      const queued = await queueTrailerWarm(metas, config, nextRunAt);
+      if (queued) this.log('debug', `Queued ${queued} title(s) for the trailer addon (${uuid})`);
     } catch (error) {
-      this.log('debug', `Trailer warm failed for ${catalogId}: ${error.message}`);
+      this.log('warn', `Trailer warming failed: ${error.message}`);
     }
   }
 
@@ -619,11 +629,17 @@ class ComprehensiveCatalogWarmer {
           const actualType = catalog.type;
           const catalogKey = `${catalogId}:${actualType}:${stableStringify(extraArgs || {})}`;
 
+          // A page built here still has its episodes, which the cached page drops, so their thumbnails warm from it.
+          let built = null;
+          const keep = (fullResult) => {
+            built = fullResult;
+            return this.projectCatalogResult(fullResult);
+          };
           const result = await cacheWrapCatalog(uuid, catalogKey, async () => {
           if (WARMER_MAL_CATALOGS.has(catalogId)) {
             const configWithUUID = { ...config, userUUID: uuid };
             const fullResult = await this.warmMALCatalog(catalogId, derivedPage, configWithUUID, extraArgs);
-            return this.projectCatalogResult(fullResult);
+            return keep(fullResult);
           } else if (catalogId === 'tmdb.trending') {
             // Special handling for tmdb.trending - call getTrending directly
             if (!uuid) {
@@ -632,7 +648,7 @@ class ComprehensiveCatalogWarmer {
             const configWithUUID = { ...config, userUUID: uuid };
             const { getTrending } = require('./getTrending');
             const fullResult = await getTrending(catalog.type, config.language, derivedPage, extraArgs.genre || null, configWithUUID, uuid, true);
-            return this.projectCatalogResult(fullResult);
+            return keep(fullResult);
           } else if (catalogId === 'tvmaze.schedule') {
             const configWithUUID = { ...config, userUUID: uuid };
             const fullResult = await getTvmazeScheduleCatalog({
@@ -647,7 +663,7 @@ class ComprehensiveCatalogWarmer {
               enableErrorCaching: false,
               maxRetries: 1,
             });
-            return this.projectCatalogResult(fullResult);
+            return keep(fullResult);
           } else {
             // Everything else goes through getCatalog
             if (!uuid) {
@@ -657,7 +673,7 @@ class ComprehensiveCatalogWarmer {
             const configWithUUID = { ...config, userUUID: uuid };
             const { getCatalog } = require('./getCatalog');
             const fullResult = await getCatalog(catalog.type, config.language, derivedPage, catalogId, extraArgs.genre || null, configWithUUID, uuid, true);
-            return this.projectCatalogResult(fullResult);
+            return keep(fullResult);
           }
           }, {
             enableErrorCaching: false,
@@ -672,8 +688,8 @@ class ComprehensiveCatalogWarmer {
           const rawMetaCount = result?.metas?.length || 0;
 
           if (rawMetaCount > 0) {
-            imageWarmQueue.offer(collectWarmupTargets(result.metas, config, catalog.type));
-            await this.warmTrailers(result.metas, config, catalogId);
+            imageWarmQueue.offer(collectWarmupTargets(built?.metas ?? result.metas, config, catalog.type));
+            await this.warmTrailers(built?.metas ?? result.metas, config, uuid);
           }
 
           if (rawMetaCount === 0) {
@@ -711,8 +727,8 @@ class ComprehensiveCatalogWarmer {
         const rawMetaCount = result?.metas?.length || 0;
 
         if (rawMetaCount > 0) {
-          imageWarmQueue.offer(collectWarmupTargets(result.metas, config, catalog.type));
-          await this.warmTrailers(result.metas, config, catalogId);
+          imageWarmQueue.offer(collectWarmupTargets(fullResult.metas, config, catalog.type));
+          await this.warmTrailers(fullResult.metas, config, uuid);
         }
 
         if (rawMetaCount === 0) {
@@ -783,6 +799,7 @@ class ComprehensiveCatalogWarmer {
     // Reset stop flag at start
     this.shouldStop = false;
     imageWarmQueue.resetStats();
+    resetTrailerWarm();
     this.isRunning = true;
     this.stats.isRunning = true;
     this.stats.totalUUIDs = this.config.uuids.length;
@@ -940,6 +957,12 @@ class ComprehensiveCatalogWarmer {
       const stoppedEarly = this.shouldStop;
       const cachedPages = this.stats.pagesFromCache ? ` (${this.stats.pagesFromCache} already cached)` : '';
       this.log('success', `Warmup ${stoppedEarly ? 'stopped' : 'complete'}! Processed ${this.config.uuids.length} UUID(s), warmed ${this.stats.catalogsWarmed}/${this.stats.totalCatalogs} catalogs and ${this.stats.pinnedWarmed}/${this.stats.totalPinned} collection genres, ${this.stats.totalPages} pages${cachedPages}, ${this.stats.totalItems} items in ${this.stats.duration}`);
+
+      const trailerStats = trailerWarmStats();
+      if (trailerStats.queued > 0) {
+        const skipped = trailerStats.skipped ? `, ${trailerStats.skipped} skipped after the addon stopped answering` : '';
+        this.log('info', `Trailer warming: ${trailerStats.queued} due, ${trailerStats.fetched} fetched, ${trailerStats.unanswered} unanswered${skipped}, ${trailerStats.outstanding} still queued`);
+      }
 
       const imageStats = imageWarmQueue.getStats();
       if (imageStats.depth > 0) {

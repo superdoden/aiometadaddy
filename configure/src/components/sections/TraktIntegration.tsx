@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import React, { useState, useEffect } from 'react';
 import { useConfig, CatalogConfig } from '@/contexts/ConfigContext';
 import { applyDisconnectRemovals, persistIntegrationCredential } from '@/lib/integrationCredentials';
@@ -841,7 +843,7 @@ export function TraktIntegration({ isOpen, onClose }: TraktIntegrationProps) {
         enabled: true,
         showInHome: true,
         source: "trakt",
-        sort: favoriteSortBy as 'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerbert' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default',
+        sort: favoriteSortBy as 'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerebert' | 'sort_title' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default',
         sortDirection: favoriteSortHow === 'desc' ? 'desc' : 'asc',
         ...(displayType && { displayType }),
       };

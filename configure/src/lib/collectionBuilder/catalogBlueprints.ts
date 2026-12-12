@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { allCatalogDefinitions } from '@/data/catalogs';
 import { flixpatrolCountries, flixpatrolServices } from '@/data/flixpatrol';
 import type { CatalogConfig } from '@/contexts/config';
 import type { CatalogBlueprint } from '@shared/catalogReconstruction';
 
 import { SUFFIX_TYPES } from '@shared/types';
+import { createMDBListOfficialCatalog } from '@/utils/catalogUtils';
 
 export { SUFFIX_TYPES };
 
@@ -126,6 +129,7 @@ function findDefinition(catalogId: string, type: string) {
 
 const FLIXPATROL_ID = /^flixpatrol\.(.+)\.([a-z]{2}|world)\.(movie|series|all)(?:\.([a-z0-9-]+))?$/;
 const MDBLIST_LIST_ID = /^mdblist\.(\d+)$/;
+const MDBLIST_OFFICIAL_ID = /^mdblist\.official\.([a-z0-9-]+)(?:\.(movies|series))?$/;
 
 interface ImportedSource {
   catalogId: string;
@@ -159,6 +163,16 @@ function reconstructFromId(source: ImportedSource): CatalogConfig | undefined {
       enableRatingPosters: true,
       metadata: { countrySlug: country.slug },
     };
+  }
+
+  const official = MDBLIST_OFFICIAL_ID.exec(source.catalogId);
+  if (official) {
+    const [, slug, media] = official;
+    const catalog = createMDBListOfficialCatalog({
+      list: { slug, name: `MDBList ${slug}` },
+      variant: media === 'movies' ? 'movie' : media === 'series' ? 'series' : 'all',
+    });
+    return source.name?.trim() ? { ...catalog, name: source.name.trim() } : catalog;
   }
 
   const list = MDBLIST_LIST_ID.exec(source.catalogId);
@@ -208,6 +222,7 @@ export function additionCount(additions: CatalogAdditions): number {
 interface MergeChild {
   catalogId: string;
   catalogType: string;
+  label?: string;
 }
 
 /** A merge needs at least two sources; the app dissolves anything smaller. */
@@ -320,7 +335,7 @@ export function resolveCatalogAdditions(
       for (const child of children) {
         const outcome = resolveChild(child);
         if (!outcome) { dropped += 1; continue; }
-        kept.push({ catalogId: child.catalogId, catalogType: child.catalogType });
+        kept.push({ catalogId: child.catalogId, catalogType: child.catalogType, ...(child.label ? { label: child.label } : {}) });
         if (outcome !== 'existing') staged.push(outcome);
       }
 
@@ -349,6 +364,7 @@ export function resolveCatalogAdditions(
           mergedSources: kept.map(child => ({
             catalogId: child.catalogId,
             catalogType: child.catalogType,
+            ...(child.label ? { label: child.label } : {}),
             originalEnabled: true,
             originalShowInHome: false,
           })),

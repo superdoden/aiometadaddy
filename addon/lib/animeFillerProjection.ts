@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { mayBeAnime, resolveAnimeEpisode } from './animeEpisodeIds';
 import { covers, episodeKind, isRecap } from './fillerData';
 import type { EpisodeKind } from './fillerData';
 
-const MARKS: Record<string, string> = { filler: '[Filler]', mixed: '[Mixed]', recap: '[Recap]' };
+// Keep in sync with `unmarked` in configure/src/components/dashboard/trackerMatchPlan.ts.
+const MARKS: Record<string, string> ={ filler: '[Filler]', mixed: '[Mixed]', recap: '[Recap]' };
 
 export async function applyAnimeFillerProjection(meta: any, config: any): Promise<void> {
   const options = config?.mal || {};

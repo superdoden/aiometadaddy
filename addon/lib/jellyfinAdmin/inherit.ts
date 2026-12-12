@@ -22,10 +22,18 @@ const TRACKERS: TrackerSlot[] = [
 ];
 
 /**
- * Bookkeeping a sub always keeps as its own, and the AIOManager/Hydra accounts,
- * which would otherwise let a sub push its install into the master's manager.
+ * Bookkeeping a sub always keeps as its own, the AIOManager/Hydra accounts
+ * (which would let a sub push its install into the master's manager), and what
+ * a household reports where: its notification links (Discord, Alexa…), its
+ * media server webhook and its scrobbling switches. Inherited, a sub's plays
+ * would land in the master's channels.
  */
-const OWN_FIELDS = new Set(['configVersion', 'lastModified', 'configHash', 'sessionId', 'managers', 'managerAccounts']);
+const OWN_FIELDS = new Set([
+  'configVersion', 'lastModified', 'configHash', 'sessionId',
+  'managers', 'managerAccounts',
+  'notificationLinks', 'mediaServerWebhookKey', 'mediaServerScrobbling',
+  'playbackReporting', 'stremioScrobbling', 'stremioScrobblingSince', 'stremioLibraryWatchlist',
+]);
 
 /** Marks a credential in the inherited map as the sub's own, even when the master holds the same one. */
 const OWN_PREFIX = 'own:';

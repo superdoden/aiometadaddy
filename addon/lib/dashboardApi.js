@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 const os = require("os");
 const process = require("process");
 const v8 = require("node:v8");
@@ -2568,8 +2570,7 @@ class DashboardAPI {
       if (this.database) {
         try {
           // Total users = non-deleted users in database
-          const userUUIDs = await this.database.getAllUserUUIDs();
-          totalUsers = userUUIDs.length;
+          totalUsers = await this.database.countUserConfigs();
 
           // New users today from database
           newUsersToday = await this.database.getUsersCreatedToday();

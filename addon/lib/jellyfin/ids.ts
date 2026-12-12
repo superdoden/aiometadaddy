@@ -1,15 +1,20 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import consola from 'consola';
 import { LRUCache } from 'lru-cache';
 import { envInt } from '../../utils/envNumber';
 import {
   CODEC_VERSION,
   Descriptor,
+  ProgramRef,
   canonicalMediaType,
   hashJellyfinId,
   isHashedJellyfinId,
   normaliseJellyfinId,
   packJellyfinId,
+  programIdOf,
   unpackJellyfinId,
+  unpackProgramId,
 } from './idsCodec';
 
 const database: any = require('../database');
@@ -21,7 +26,7 @@ const cache = new LRUCache<string, Descriptor>({
 });
 
 const persisted = new LRUCache<string, true>({
-  max: envInt('JELLYFIN_ID_PERSISTED_MAX', 50000, 1),
+  max: envInt('JELLYFIN_ID_PERSISTED_MAX', 100000, 1),
 });
 
 let pending: Array<{ id: string; payload: Descriptor; codecVersion: number }> = [];
@@ -58,13 +63,18 @@ export function encodeJellyfinId(raw: Descriptor): string {
   const id = hashJellyfinId(d);
   cache.set(id, d);
 
-  if (!persisted.has(id)) {
+  if (!persisted.get(id)) {
     persisted.set(id, true);
     pending.push({ id, payload: d, codecVersion: CODEC_VERSION });
     scheduleFlush();
   }
 
   return id;
+}
+
+/** Whether a hashed Id is saved or on its way to being saved; one whose save failed is not, until it is encoded again. */
+export function jellyfinIdQueued(id: string): boolean {
+  return persisted.has(id);
 }
 
 export async function decodeJellyfinId(raw: string): Promise<Descriptor | null> {
@@ -90,6 +100,24 @@ export async function decodeJellyfinId(raw: string): Promise<Descriptor | null> 
   }
 
   return null;
+}
+
+export type ProgramDescriptor = { k: 'program' } & ProgramRef;
+
+export async function decodeProgramId(raw: string): Promise<ProgramDescriptor | null> {
+  const packed = unpackProgramId(raw);
+  if (!packed) return null;
+  const channel = await decodeJellyfinId(packed.channel);
+  if (!channel || channel.k !== 'channel') return null;
+  return { k: 'program', t: channel.t, i: channel.i, at: packed.at };
+}
+
+export async function decodeLiveId(raw: string): Promise<Descriptor | ProgramDescriptor | null> {
+  return unpackProgramId(raw) ? decodeProgramId(raw) : decodeJellyfinId(raw);
+}
+
+export function encodeProgramId(ref: ProgramRef, channelId = encodeJellyfinId({ k: 'channel', t: ref.t, i: ref.i })): string | null {
+  return programIdOf(channelId, ref.at);
 }
 
 export async function flushPendingJellyfinIds(): Promise<void> {

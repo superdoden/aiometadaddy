@@ -1,11 +1,18 @@
 import { useCallback, useContext, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { toast } from "sonner";
+import { Loader2, Save } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ConfigContext } from "@/contexts/ConfigContext";
 import { SaveContext } from "@/contexts/SaveContext";
+import { JellyfinAdminContext, type StreamOption } from "@/contexts/JellyfinAdminContext";
 import type { AppConfig } from "@/contexts/config";
-import { JellyfinDialog } from "@/components/JellyfinDialog";
-import type { StreamOption } from "@/components/jellyfin/StreamPicker";
-import { setRequestAdminKey } from "@/lib/adminRequestAuth";
+import { householdIssue } from "@/lib/cardAccounts";
+import { signRequestsAsAdmin } from "@/lib/adminRequestAuth";
+import { cn } from "@/lib/utils";
+import { JellyfinSettings } from "@/components/sections/JellyfinSettings";
+import { PeopleSettings } from "@/components/sections/PeopleSettings";
 import { ApiError, type JellyfinAdminApi } from "./api";
 
 function stableStringify(value: unknown): string {
@@ -27,6 +34,7 @@ function fingerprint(config: AppConfig | null): string {
 interface AdminJellyfinEditorProps {
   api: JellyfinAdminApi;
   uuid: string;
+  name: string;
   alias: string | null;
   streamOptions: StreamOption[];
   onClose: () => void;
@@ -34,21 +42,20 @@ interface AdminJellyfinEditorProps {
 }
 
 /**
- * The configuration page's Jellyfin dialog, run on another configuration: it
- * reads and writes through the admin routes instead of the page's own config.
+ * The configuration page's Jellyfin and People sections, run on another
+ * configuration: they read and write through the admin routes instead of the
+ * page's own config, and their requests carry the admin key.
  */
-export function AdminJellyfinEditor({ api, uuid, alias, streamOptions, onClose, onSaved }: AdminJellyfinEditorProps) {
+export function AdminJellyfinEditor({ api, uuid, name, alias, streamOptions, onClose, onSaved }: AdminJellyfinEditorProps) {
   const outer = useContext(ConfigContext);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [saved, setSaved] = useState<AppConfig | null>(null);
   const [version, setVersion] = useState(0);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState("");
+  const [tab, setTab] = useState("people");
 
-  useEffect(() => {
-    setRequestAdminKey(api.adminKey);
-    return () => setRequestAdminKey(null);
-  }, [api.adminKey]);
+  useEffect(() => signRequestsAsAdmin(api.adminKey), [api.adminKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -70,6 +77,7 @@ export function AdminJellyfinEditor({ api, uuid, alias, streamOptions, onClose, 
   }, [uuid]);
 
   const isDirty = useMemo(() => fingerprint(config) !== fingerprint(saved), [config, saved]);
+  const saveBlockedBy = useMemo(() => (config ? householdIssue(config, uuid) : null), [config, uuid]);
 
   const save = useCallback(async (force = false) => {
     if (!config) return;
@@ -106,19 +114,22 @@ export function AdminJellyfinEditor({ api, uuid, alias, streamOptions, onClose, 
     ...outer,
     config,
     setConfig: setAppConfig,
-    auth: { authenticated: true, userUUID: uuid, password: null, installUrl: null },
+    auth: { ...outer.auth, authenticated: true, userUUID: uuid, password: null },
     setAuth: () => undefined,
   };
 
+  const canSave = saveBlockedBy === null;
   const saveValue = {
-    requestSave: () => { void save(); },
+    requestSave: () => { if (canSave) void save(); },
     isSaving,
     error,
-    savedConfig: null,
-    markConfigPersisted: () => undefined,
+    savedConfig: { userUUID: uuid, installUrl: "" },
+    persistedConfig: saved,
+    markConfigPersisted: (persisted: AppConfig) => setSaved(persisted),
     isDirty,
-    canSave: true,
+    canSave,
     missingKeys: [],
+    saveBlockedBy,
     openInstall: () => undefined,
     installUrl: "",
   };
@@ -132,7 +143,38 @@ export function AdminJellyfinEditor({ api, uuid, alias, streamOptions, onClose, 
   return (
     <ConfigContext.Provider value={configValue}>
       <SaveContext.Provider value={saveValue}>
-        <JellyfinDialog open onOpenChange={close} userUUID={uuid} addressId={alias ?? undefined} streamOptions={streamOptions} />
+        <JellyfinAdminContext.Provider value={{ addressId: alias, streamOptions }}>
+          <Dialog open onOpenChange={close}>
+            <DialogContent className="max-h-[92vh] w-[min(96vw,80rem)] overflow-y-auto sm:max-w-none">
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2">
+                  <img src="/jellyfin_icon.svg" alt="" aria-hidden="true" className="h-5 w-5 object-contain" />
+                  {name}
+                </DialogTitle>
+                <DialogDescription>
+                  The configuration page's own Jellyfin and People settings for this configuration. Changes take effect once saved.
+                </DialogDescription>
+              </DialogHeader>
+              <Tabs value={tab} onValueChange={setTab}>
+                <TabsList>
+                  <TabsTrigger value="people">People</TabsTrigger>
+                  <TabsTrigger value="jellyfin">Jellyfin</TabsTrigger>
+                </TabsList>
+                <TabsContent value="people" className="pt-4"><PeopleSettings /></TabsContent>
+                <TabsContent value="jellyfin" className="pt-4"><JellyfinSettings /></TabsContent>
+              </Tabs>
+              <div className="sticky bottom-0 -mx-4 -mb-4 mt-6 flex flex-col gap-2 border-t bg-card px-4 py-3 sm:-mx-6 sm:-mb-6 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+                <p className={cn("text-xs", saveBlockedBy ? "text-destructive" : isDirty ? "text-amber-400" : "text-muted-foreground")}>
+                  {saveBlockedBy ?? (isDirty ? "Unsaved changes. Clients see users, PINs and settings only once saved." : "Everything here is saved.")}
+                </p>
+                <Button size="sm" disabled={!canSave || isSaving || !isDirty} onClick={() => void save()} className="w-full sm:w-auto">
+                  {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                  Save
+                </Button>
+              </div>
+            </DialogContent>
+          </Dialog>
+        </JellyfinAdminContext.Provider>
       </SaveContext.Provider>
     </ConfigContext.Provider>
   );

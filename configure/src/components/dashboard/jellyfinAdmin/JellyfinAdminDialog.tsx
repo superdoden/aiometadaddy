@@ -778,6 +778,7 @@ export function JellyfinAdminDialog({ isOpen, onClose }: { isOpen: boolean; onCl
         <AdminJellyfinEditor
           api={api}
           uuid={editing.uuid}
+          name={labelOf(editing)}
           alias={overview?.aliasesEnabled ? editing.alias : null}
           streamOptions={streamOptions}
           onClose={() => setEditing(null)}

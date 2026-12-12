@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 const { tvdbLanguageChain, pickTranslation, pickArtwork }: any = require('../utils/tvdbLanguage');
 require("dotenv").config();
 const { getGenreList }: any = require("./getGenreList");
@@ -22,10 +24,12 @@ import { hasAgeRatingCap } from '../utils/ageRating';
 import { buildCertificationMap } from '../utils/contentRating';
 const { cacheWrapMetaSmart, cacheWrapGlobal }: any = require('./getCache');
 const { getSetting }: any = require('./settingsService');
+const { resolveSeriesRuntime }: any = require('./tmdbSeriesRuntime');
 import { fetchImdbSuggestions, type ImdbSuggestion } from '../utils/imdbSuggestions.js';
 import { fetchLumiereSearch, fetchLumierePeopleSearch, type LumiereResult } from '../utils/lumiereSearch.js';
 import { lumiereApiBase } from '../utils/lumiereLists.js';
 import { mapWithLimit } from '../utils/concurrency.js';
+import { throwIfSearchSuperseded, isSearchSuperseded } from './searchSupersede';
 const idMappings: any = require('./id-mappings');
 
 
@@ -122,6 +126,8 @@ async function parseTvdbSearchResult(type: string, extendedRecord: any, language
   let certification: string | null = null;
   let certifications: Record<string, string> | null = null;
   let movieReleaseDates: any = null;
+  // The age gate at the end of TVDB search drops anything with no known certification,
+  // so a cap needs the lookup even when the rating itself is not displayed.
   if (config.displayAgeRating || hasAgeRatingCap(config)) {
     try {
       let tmdbRatings: any = null;
@@ -167,6 +173,7 @@ async function parseTvdbSearchResult(type: string, extendedRecord: any, language
   let stremioId: string = `tvdb:${extendedRecord.id}`;
   if(imdbId) stremioId = imdbId;
   const logoUrl = findArtwork(extendedRecord.artworks, type === 'movie' ? 25 : 23, langCode3, config);
+  const backgroundUrl = findArtwork(extendedRecord.artworks, type === 'movie' ? 15 : 3, null, config);
   const validLogoUrl = logoUrl && typeof logoUrl === 'string' && !logoUrl.includes('undefined') && logoUrl !== 'null' ? logoUrl : imdbId? imdb.getLogoFromImdb(imdbId) : null;
 
   return {
@@ -190,6 +197,7 @@ async function parseTvdbSearchResult(type: string, extendedRecord: any, language
       ? { certification, certifications, releaseDates: movieReleaseDates }
       : { certification, certifications },
     logo: validLogoUrl,
+    background: backgroundUrl || null,
     runtime: type === 'movie' ? Utils.parseRunTime(extendedRecord.runtime) : Utils.parseRunTime(extendedRecord.averageRuntime),
     genres: extendedRecord.genres?.map((g: any) => g.name) || [],
     imdbRating: imdbId ? await getImdbRating(imdbId, type) : 'N/A',
@@ -233,6 +241,7 @@ async function performAnimeSearch(type: string, query: string, language: string,
 
   logger.debug(`Found ${searchResults.length} anime results for query: "${query}"`);
 
+  throwIfSearchSuperseded();
   const metas = await Utils.parseAnimeCatalogMetaBatch(searchResults, config, language, false, { light: config._searchLight === true });
   return metas;
 }
@@ -271,6 +280,7 @@ async function performKitsuSearch(type: string, query: string, language: string,
 
     logger.debug(`Found ${searchResults.length} Kitsu results for query: "${query}" of type ${type}`);
 
+    throwIfSearchSuperseded();
     const metas = await Promise.all(
       searchResults.map(async (item: any) => {
         try {
@@ -388,6 +398,7 @@ async function performKitsuSearch(type: string, query: string, language: string,
 
     return finalMetas;
   } catch (error: any) {
+    if (isSearchSuperseded(error)) throw error;
     logger.error(`Kitsu search failed for "${query}":`, error.message);
     return [];
   }
@@ -578,6 +589,7 @@ async function performTmdbSearch(type: string, query: string, language: string, 
     && !(type === 'movie' && config.hideUnreleasedDigitalSearch);
   const lightGenres = light ? await getGenreList('tmdb', language, type === 'movie' ? 'movie' : 'series', config).catch(() => []) : [];
 
+  throwIfSearchSuperseded();
   const hydrationPromises = sortedRawResults.map(async (media: any) => {
     try {
         const mediaType = media.media_type === 'movie' ? 'movie' : 'series';
@@ -610,8 +622,8 @@ async function performTmdbSearch(type: string, query: string, language: string, 
           || details.images?.backdrops?.find((b: any) => b.iso_639_1 === null)
           || details.images?.backdrops?.find((b: any) => b.iso_639_1 === language.split('-')[0])
           || details.images?.backdrops?.[0];
-        const selectedLogo = Utils.selectTmdbImageByLang(details.images?.logos, config, 'iso_639_1', originalLanguage);
-        const selectedPoster = Utils.selectTmdbImageByLang(details.images?.posters, config, 'iso_639_1', originalLanguage);
+        const selectedLogo = Utils.selectTmdbImageByLang(details.images?.logos, config, 'iso_639_1', originalLanguage, Utils.tmdbOriginCountries(details));
+        const selectedPoster = Utils.selectTmdbImageByLang(details.images?.posters, config, 'iso_639_1', originalLanguage, Utils.tmdbOriginCountries(details));
         const fallbackImage = `${host}/missing_poster.png`;
         logoUrl = selectedLogo?.file_path ? tmdbImageUrl(tmdbLogoSize(selectedLogo?.width), selectedLogo?.file_path) : null;
         backgroundUrl = selectedBg?.file_path ? tmdbImageUrl(tmdbBackdropSize(selectedBg?.width), selectedBg?.file_path) : details.backdrop_path ? tmdbImageUrl(tmdbBackdropSize(), details.backdrop_path) : null;
@@ -651,7 +663,7 @@ async function performTmdbSearch(type: string, query: string, language: string, 
         if(allIds.tvdbId) parsed._tvdbId = String(allIds.tvdbId);
         parsed.keywords = moviedb.keywordNamesOf(details) ?? [];
         parsed.runtime = type === 'movie' ? Utils.parseRunTime(details.runtime) : null;
-        if(type === 'series') parsed.runtime  = Utils.parseRunTime(details.episode_run_time?.[0] ?? details.last_episode_to_air?.runtime ?? details.next_episode_to_air?.runtime ?? null);
+        if(type === 'series') parsed.runtime  = Utils.parseRunTime(await resolveSeriesRuntime(details));
         parsed.app_extras = { releaseDates: details.release_dates, certification, certifications };
         return { parsed, details };
     } catch (error: any) {
@@ -747,9 +759,11 @@ function hydrateImdbId(type: string, imdbId: string, language: string, config: a
 
 // Results keep the provider's order, since its ranking is the reason to use it.
 async function hydrateImdbIds(type: string, results: Array<{ imdbId: string; title: string }>, language: string, config: any): Promise<any[]> {
+  throwIfSearchSuperseded();
   const hydrated = await mapWithLimit(results, (result) =>
     hydrateImdbId(type, result.imdbId, language, config)
       .catch((error: any) => {
+        if (isSearchSuperseded(error)) throw error;
         logger.debug(`Could not hydrate ${result.imdbId} (${result.title}): ${error.message}`);
         return [];
       }));
@@ -892,6 +906,7 @@ async function performSimklAnimeSearch(type: string, query: string, language: st
   }
 
   const items = matching.map((item: any) => normalizeSimklSearchItem(item, itemType));
+  throwIfSearchSuperseded();
   const metas = await parseSimklItems(items, itemType, config, config.userUUID, false, true);
 
   logger.info(`Simkl anime search returned ${metas.length} of ${results.length} results in ${Date.now() - startTime}ms`);
@@ -998,6 +1013,7 @@ async function performSimklSearch(type: string, query: string, language: string,
 
   let detailLookups = 0;
 
+  throwIfSearchSuperseded();
   const built = await mapWithLimit(results, async (item: any) => {
     try {
       const simklId = item?.ids?.simkl_id || item?.ids?.simkl;
@@ -1238,6 +1254,7 @@ async function performTmdbPeopleSearch(type: string, query: string, language: st
     }
 
     const fallbackImage = `${host}/missing_poster.png`;
+    throwIfSearchSuperseded();
     const metas = (await Promise.all(
       pageResults
       .map(async (media: any) => {
@@ -1290,6 +1307,7 @@ async function performTmdbPeopleSearch(type: string, query: string, language: st
     return metas;
 
   } catch (error: any) {
+    if (isSearchSuperseded(error)) throw error;
     logger.error(`[People Search] Error: ${error.message}`);
     return [];
   }
@@ -1386,8 +1404,8 @@ async function matchAndEnrichFromTMDB(suggestion: { title: string; year: string 
       || details.images?.backdrops?.find((b: any) => b.iso_639_1 === null)
       || details.images?.backdrops?.find((b: any) => b.iso_639_1 === langCode)
       || details.images?.backdrops?.[0];
-    const selectedLogo = Utils.selectTmdbImageByLang(details.images?.logos, config, 'iso_639_1', originalLanguage);
-    const selectedPoster = Utils.selectTmdbImageByLang(details.images?.posters, config, 'iso_639_1', originalLanguage);
+    const selectedLogo = Utils.selectTmdbImageByLang(details.images?.logos, config, 'iso_639_1', originalLanguage, Utils.tmdbOriginCountries(details));
+    const selectedPoster = Utils.selectTmdbImageByLang(details.images?.posters, config, 'iso_639_1', originalLanguage, Utils.tmdbOriginCountries(details));
 
     const fallbackImage = `${host}/missing_poster.png`;
     const logoUrl = selectedLogo?.file_path ? tmdbImageUrl(tmdbLogoSize(selectedLogo.width), selectedLogo.file_path) : null;
@@ -1425,12 +1443,7 @@ async function matchAndEnrichFromTMDB(suggestion: { title: string; year: string 
     parsed.keywords = moviedb.keywordNamesOf(details) ?? [];
     parsed.runtime = type === 'movie' ? Utils.parseRunTime(details.runtime) : null;
     if (type === 'series') {
-      parsed.runtime = Utils.parseRunTime(
-        details.episode_run_time?.[0] ??
-        details.last_episode_to_air?.runtime ??
-        details.next_episode_to_air?.runtime ??
-        null
-      );
+      parsed.runtime = Utils.parseRunTime(await resolveSeriesRuntime(details));
     }
 
     parsed.app_extras = { releaseDates: details.release_dates, certification, certifications };
@@ -1444,33 +1457,44 @@ async function matchAndEnrichFromTMDB(suggestion: { title: string; year: string 
 }
 
 
-async function performAiSearch(query: string, language: string, config: any): Promise<{ metas: any[]; error?: string }> {
+async function performAiSearch(query: string, language: string, config: any): Promise<{ metas: any[]; error?: string; webSearchFailed?: string }> {
   const startTime = Date.now();
   const aiProvider = config.search?.ai_provider || 'gemini';
   const aiModel = aiProvider === 'openrouter'
     ? (config.search?.ai_model || 'google/gemini-2.5-flash')
     : resolveGeminiModel(config.search?.ai_model);
-  const aiWebSearch = aiProvider === 'openrouter'
+  const wantsWebSearch = aiProvider === 'openrouter'
     ? config.search?.ai_openrouter_web_search !== false
     : config.search?.ai_web_search === true;
+  // An engine here searches and hands the model its results, so it serves any model; otherwise the provider's own search.
+  const webSearch = require('../utils/webSearch');
+  const chosen = webSearch.chosenWebSearch(config, config.search?.ai_web_search_via);
+  const webSource = wantsWebSearch ? chosen.source : null;
+  const aiWebSearch = chosen.provider && wantsWebSearch && (aiProvider !== 'openrouter' || !require('../utils/ai-endpoint').isCustomAiEndpoint());
 
-  logger.info(`Starting AI search for query: "${query}" (provider: ${aiProvider}, model: ${aiModel}, webSearch: ${aiWebSearch})`);
+  logger.info(`Starting AI search for query: "${query}" (provider: ${aiProvider}, model: ${aiModel}, webSearch: ${webSource ? webSource.engine.id : aiWebSearch})`);
 
   try {
     let suggestions: any[];
+    throwIfSearchSuperseded();
+    const web = webSource ? await webSearch.webContext(webSource, `${query} movies and TV series`, { limit: 10 }) : null;
+    const webResults = web?.text || '';
+    // A search that ran without the web still answers; the reason goes with it for the catalog to show.
+    const degraded = web?.failure ? { webSearchFailed: web.failure } : {};
+    throwIfSearchSuperseded();
 
     if (aiProvider === 'openrouter') {
       const openrouterKey = config.apiKeys?.openrouter;
       const effectiveModel = withWebSearch(aiModel, aiWebSearch);
-      suggestions = await performOpenRouterSearch(openrouterKey, query, 'mixed', language, effectiveModel);
+      suggestions = await performOpenRouterSearch(openrouterKey, query, 'mixed', language, effectiveModel, webResults);
     } else {
       const geminiKey = config.apiKeys?.gemini || process.env.BUILT_IN_GEMINI_API_KEY;
-      suggestions = await performGeminiSearch(geminiKey, query, 'mixed', language, aiModel, aiWebSearch);
+      suggestions = await performGeminiSearch(geminiKey, query, 'mixed', language, aiModel, aiWebSearch, webResults);
     }
 
     if (!suggestions || suggestions.length === 0) {
       logger.info('AI search returned no suggestions.');
-      return { metas: [] };
+      return { metas: [], ...degraded };
     }
 
     logger.debug(`AI search returned ${suggestions.length} suggestions`);
@@ -1478,6 +1502,7 @@ async function performAiSearch(query: string, language: string, config: any): Pr
     logger.info(`Starting combined TMDB match+enrich for ${suggestions.length} suggestions`);
     const enrichStart = Date.now();
 
+    throwIfSearchSuperseded();
     const enrichPromises = suggestions.map((suggestion: any) =>
       matchAndEnrichFromTMDB(suggestion, language, config)
     );
@@ -1504,9 +1529,10 @@ async function performAiSearch(query: string, language: string, config: any): Pr
     const totalTime = Date.now() - startTime;
     logger.success(`AI search completed in ${totalTime}ms. Returning ${filteredResults.length} results.`);
 
-    return { metas: filteredResults };
+    return { metas: filteredResults, ...degraded };
 
   } catch (error: any) {
+    if (isSearchSuperseded(error)) throw error;
     const totalTime = Date.now() - startTime;
     logger.error(`AI search failed after ${totalTime}ms:`, error.message);
     return {
@@ -1533,6 +1559,7 @@ async function performTvdbCollectionsSearch(query: string, language: string, con
 
     logger.debug(`Found ${collectionsResults.length} collection results.`);
 
+    throwIfSearchSuperseded();
     const metas = await Promise.all(
       collectionsResults.map(async (collection: any) => {
         try {
@@ -1574,6 +1601,7 @@ async function performTvdbCollectionsSearch(query: string, language: string, con
 
     return finalMetas;
   } catch (error: any) {
+    if (isSearchSuperseded(error)) throw error;
     logger.error('Error in TVDB collections search:', error.message);
     return [];
   }
@@ -1582,6 +1610,7 @@ async function performTvdbCollectionsSearch(query: string, language: string, con
 async function performTvdbSearch(type: string, query: string, language: string, config: any, page: number = 1): Promise<any[]> {
   if (isImdbId(query)) {
     logger.info(`Detected IMDb ID: ${query}, using TVDB findByImdbId`);
+    throwIfSearchSuperseded();
     try {
       const imdbId = query.trim();
       const results = await tvdb.findByImdbId(imdbId, config);
@@ -1647,6 +1676,7 @@ async function performTvdbSearch(type: string, query: string, language: string, 
   }
   logger.debug(`Found ${uniqueIds.length} unique TVDB IDs to fetch details for.`);
 
+  throwIfSearchSuperseded();
   const detailPromises = uniqueIds.map((id: string) => {
     return type === 'movie'
       ? tvdb.getMovieExtended(id, config)
@@ -1659,6 +1689,7 @@ async function performTvdbSearch(type: string, query: string, language: string, 
 
   logger.debug(`Successfully fetched extended details for ${detailedResults.length} items.`);
 
+  throwIfSearchSuperseded();
   const parsePromises = detailedResults.map((record: any) =>
     parseTvdbSearchResult(type, record, language, config)
   );
@@ -1733,6 +1764,7 @@ async function performTvdbPeopleSearch(type: string, query: string, language: st
   }
   logger.debug(`Found ${uniqueIds.length} unique TVDB IDs to fetch details for.`);
 
+  throwIfSearchSuperseded();
   const detailPromises = uniqueIds.map((id: string) => {
     return type === 'movie'
       ? tvdb.getMovieExtended(id, config)
@@ -1745,6 +1777,7 @@ async function performTvdbPeopleSearch(type: string, query: string, language: st
 
   logger.debug(`Successfully fetched extended details for ${detailedResults.length} items.`);
 
+  throwIfSearchSuperseded();
   const parsePromises = detailedResults.map((record: any) =>
     parseTvdbSearchResult(type, record, language, config)
   );
@@ -1850,9 +1883,11 @@ async function performTvmazeSearch(query: string, language: string, config: any,
     }
   };
 
+  throwIfSearchSuperseded();
   await Promise.all(titleResults.map((result: any) => addResult(result.show, result.score)));
 
   if (peopleResults.length > 0) {
+    throwIfSearchSuperseded();
     const personId = peopleResults[0].person.id;
     const castCredits = await tvmaze.getPersonCastCredits(personId);
     await Promise.all(castCredits.map((credit: any) => addResult(credit._embedded.show, 0)));
@@ -1865,6 +1900,7 @@ async function performTvmazeSearch(query: string, language: string, config: any,
   }
 
   logger.info(`Initial searches failed for "${query}". Trying fallback tiers...`);
+  throwIfSearchSuperseded();
 
   const tmdbResults = await moviedb.searchTv({ query: query, language }, config);
   if (tmdbResults?.results?.length > 0) {
@@ -1972,6 +2008,7 @@ async function performTraktSearch(type: string, query: string, language: string,
 
     logger.debug(`Trakt limiting results to ${limitedResults.length}, sorted by votes`);
 
+    throwIfSearchSuperseded();
     const metas = await Promise.all(
       limitedResults.map(async (media: any) => {
         try {
@@ -2101,6 +2138,7 @@ async function performTraktSearch(type: string, query: string, language: string,
     return finalMetas;
 
   } catch (error: any) {
+    if (isSearchSuperseded(error)) throw error;
     logger.error(`Trakt search failed for "${query}":`, error.message);
     return [];
   }
@@ -2147,6 +2185,7 @@ async function performMdbListSearch(type: string, query: string, language: strin
       .map((m: any) => m?.ids?.tmdbid)
       .filter(Boolean);
 
+    throwIfSearchSuperseded();
     const batchMediaInfo = await fetchMDBListBatchMediaInfo(
       "tmdb",
       searchType,
@@ -2234,6 +2273,7 @@ async function performMdbListSearch(type: string, query: string, language: strin
     return finalMetas;
   }
   catch (error: any) {
+    if (isSearchSuperseded(error)) throw error;
     logger.error(`MDBList search failed for "${query}":`, error.message);
     return [];
   }
@@ -2319,6 +2359,7 @@ async function performTraktPeopleSearch(type: string, query: string, language: s
     const personCount = limitedResults.filter((r: any) => r.matchType === 'person').length;
     logger.debug(`Trakt limiting results to ${limitedResults.length} (${titleCount} title, ${personCount} person), sorted by votes`);
 
+    throwIfSearchSuperseded();
     const metas = await Promise.all(
       limitedResults.map(async (media: any) => {
         try {
@@ -2453,6 +2494,7 @@ async function performTraktPeopleSearch(type: string, query: string, language: s
     return finalMetas;
 
   } catch (error: any) {
+    if (isSearchSuperseded(error)) throw error;
     logger.error(`Trakt search failed for "${query}":`, error.message);
     return [];
   }
@@ -2490,7 +2532,7 @@ function getProviderFromSearchId(searchId: string): string {
   }
 }
 
-async function getSearch(id: string, type: string, language: string, extra: any, config: any): Promise<{ metas: any[]; error?: string }> {
+async function getSearch(id: string, type: string, language: string, extra: any, config: any): Promise<{ metas: any[]; error?: string; webSearchFailed?: string }> {
   const searchStartTime = Date.now();
 
   const queryText = extra?.search || extra?.genre_id || extra?.va_id || 'N/A';
@@ -2502,7 +2544,9 @@ async function getSearch(id: string, type: string, language: string, extra: any,
     }
 
     let metas: any[] = [];
+    let webSearchFailed: string | undefined;
     const page = extra.page ? parseInt(extra.page) : 1;
+    throwIfSearchSuperseded();
     switch (id) {
       case 'mal.genre_search':
         if (extra.genre_id) {
@@ -2538,6 +2582,7 @@ async function getSearch(id: string, type: string, language: string, extra: any,
           const aiResult = await performAiSearch(query, language, config);
           if (aiResult.error) return { metas: [], error: aiResult.error };
           metas = aiResult.metas;
+          webSearchFailed = aiResult.webSearchFailed;
         }
         break;
 
@@ -2750,8 +2795,9 @@ async function getSearch(id: string, type: string, language: string, extra: any,
       logger.info(`Filtered out ${beforeFilterCount - afterFilterCount} malformed search results`);
     }
 
-    return { metas };
+    return { metas, ...(webSearchFailed ? { webSearchFailed } : {}) };
   } catch (error: any) {
+    if (isSearchSuperseded(error)) throw error;
     const searchDuration = Date.now() - searchStartTime;
     logger.error(`Search failed after ${searchDuration}ms for "${queryText}" (${id}):`, error);
 

@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import consola from 'consola';
 import { envInt } from '../../utils/envNumber';
 import { ACCOUNT_SERVICES, credentialOf, ownTokenId, trackerConfig } from '../accounts';
 import { credentialFor } from './trackerSource';
+import type { SortValues } from './items';
 
 const logger = consola.withTag('Jellyfin');
 
@@ -15,6 +18,8 @@ export interface WatchlistEntry {
   addedAt: number;
   film?: boolean;
   identity?: string;
+  /** Taken from the list's own entry, so favourites can be ordered without building every title. */
+  sort?: SortValues;
 }
 
 export type WatchlistIds = { imdb?: string; tmdb?: number | string; tvdb?: number | string; kitsu?: number | string; mal?: number | string };
@@ -141,17 +146,19 @@ export async function shelfCacheWindowMs(config: any): Promise<number> {
 }
 
 async function shelfEntries(userUUID: string, config: any, catalog: Shelf, need: number): Promise<{ rows: WatchlistEntry[]; ok: boolean; exhausted: boolean }> {
-  const { fetchWindow } = require('./items');
+  const { fetchWindow, sortValuesOf } = require('./items');
   const { profileTags } = require('./profiles');
   const max = Math.min(envInt('JELLYFIN_WATCHLIST_MAX_ITEMS', 5000, 100), Math.max(1, need));
   try {
-    const window = await fetchWindow(userUUID, { id: catalog.id, type: catalog.type, name: catalog.id, pageSize: 0, extra: [] }, 0, max, {}, catalog.keep, profileTags(config));
+    // A shelf keeping one kind of a mixed list counts and places its own walk, apart from a browse of the whole list.
+    const keepKey = catalog.keep ? `#shelf:${catalog.kind ?? 'kept'}` : '';
+    const window = await fetchWindow(userUUID, { id: catalog.id, type: catalog.type, name: catalog.id, pageSize: 0, extra: [] }, 0, max, {}, catalog.keep, profileTags(config), keepKey);
     const rows: WatchlistEntry[] = [];
     window.items.forEach((meta: any, rank: number) => {
       if (!meta?.id) return;
       const kind: WatchlistKind = catalog.kind ?? (meta.type === 'movie' ? 'movies' : 'series');
       const mediaType: WatchlistEntry['mediaType'] = kind === 'anime' ? 'anime' : meta.type === 'movie' ? 'movie' : 'series';
-      rows.push({ metaId: String(meta.id), mediaType, kind, addedAt: Date.parse(meta._listedAt ?? '') || -rank, ...(kind === 'anime' && meta.type === 'movie' ? { film: true } : {}) });
+      rows.push({ metaId: String(meta.id), mediaType, kind, addedAt: Date.parse(meta._listedAt ?? '') || -rank, sort: sortValuesOf(meta), ...(kind === 'anime' && meta.type === 'movie' ? { film: true } : {}) });
     });
     return { rows, ok: !window.failed, exhausted: !window.hasMore };
   } catch (error: any) {

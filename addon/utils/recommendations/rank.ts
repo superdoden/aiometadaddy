@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import consola from 'consola';
 import type { TasteProfile } from './profile';
 import { collectWatchedRows, rowKind, titleKeys, watchedIndex, type WatchedRow } from './history';
 import { envInt } from '../envNumber';
+import { matchTitle } from '../titleMatch';
 
 const logger = consola.withTag('Recommendations');
 
@@ -24,7 +27,7 @@ function replyBudget(picks: number, effort: string): number {
 
 /** Models search for a plain question and not for a JSON ranking prompt, so the
  *  search is asked separately and its answer passed in. Shared between users. */
-async function fetchRecent(profile: TasteProfile, kind: RecommendKind, chosen: any, config: any): Promise<string> {
+async function fetchRecent(profile: TasteProfile, kind: RecommendKind, chosen: any, config: any, userUUID: string): Promise<string> {
   const { cacheWrapGlobal }: any = require('../../lib/getCache');
   const now = new Date().getFullYear();
   const shape = kind === 'movie' ? 'films'
@@ -36,21 +39,35 @@ async function fetchRecent(profile: TasteProfile, kind: RecommendKind, chosen: a
     + 'List title and year, one per line, with a few words on each. Only titles that have actually been released.';
 
   const { createHash } = require('crypto');
-  const key = `recommendations:recent:${kind}:${chosen.model}:${createHash('md5').update(question).digest('hex')}`;
+  const key = `recommendations:recent:${kind}:${chosen.model}:${createHash('md5').update(question).digest('hex')}${chosen.webSource ? `:${chosen.webSource.engine.id}` : ''}`;
 
   return cacheWrapGlobal(key, async () => {
     const { generateContent } = require(chosen.clientPath);
     try {
       const { reasoningEffort, budgetFor }: any = require('./provider');
+      // Through an engine here the results are searched here and handed to the model, which then only reads. Short
+      // searches find release lists where a sentence finds news pages, and being the same for everyone they are
+      // shared through the search cache; films and shows are asked apart, since one search for both finds neither.
+      const searches = kind === 'movie' ? [`best new movies ${now}`]
+        : kind === 'series' ? [`best new tv shows ${now}`]
+          : kind === 'anime' ? [`new anime ${now}`]
+            : [`best new movies ${now}`, `best new tv shows ${now}`];
+      const { webContext, noteWebSearch } = require('../webSearch');
+      const web: Array<{ text: string; failure: string | null }> = chosen.webSource
+        ? await Promise.all(searches.map((search) => webContext(chosen.webSource, search, { limit: 10 })))
+        : [];
+      if (chosen.webSource) await noteWebSearch('recommendations', userUUID, web.find((one) => one.failure)?.failure ?? null);
+      const found = web.map((one) => one.text).filter(Boolean).join('\n');
+      if (chosen.webSource && !found) return '';
       const result = await generateContent({
         apiKey: chosen.apiKey,
         model: chosen.model,
-        prompt: question,
-        useGrounding: true,
+        prompt: found ? `${question}\n\nAnswer from these web results, not from memory:\n${found}` : question,
+        useGrounding: !chosen.webSource,
         reasoningEffort: reasoningEffort(config),
         // Floored at the client's own default, which this call used to get.
         maxTokens: budgetFor(2048, reasoningEffort(config), 8192),
-        timeout: 60000,
+        timeout: envInt('RECOMMENDATION_RECENT_TIMEOUT', 60, 5) * 1000,
       });
       const queries = result?.groundingMetadata?.webSearchQueries;
       const usage = result?.usage;
@@ -165,6 +182,17 @@ export function eraBrief(rows: WatchedRow[], kind: RecommendKind, want: number, 
   ].filter(Boolean).join(' ');
 }
 
+/** A model follows "French (France)" more reliably than "fr-FR", so the tag is
+ *  spelled out in English. A tag that cannot be named is passed on as it is. */
+function languageName(tag: string): string {
+  try {
+    const names = new Intl.DisplayNames(['en'], { type: 'language', languageDisplay: 'standard', fallback: 'none' });
+    return names.of(tag) || tag;
+  } catch {
+    return tag;
+  }
+}
+
 function buildPrompt(
   profile: TasteProfile,
   kind: RecommendKind,
@@ -172,7 +200,8 @@ function buildPrompt(
   want: number,
   watched: WatchedRow[] = [],
   searchMode: SearchMode = false,
-  recent = ''
+  recent = '',
+  reasonTag = ''
 ): string {
   // Each kind has its own row, so they must not overlap. Anime is television and
   // anime films are films, so without saying otherwise a quarter-anime library
@@ -206,6 +235,9 @@ function buildPrompt(
     'Return JSON: {"picks":[{"title":"…","year":1999,"kind":"movie"|"series","fit":8,"reason":"…"}]}',
     'Keep each reason under 15 words. Long reasons cost more than they are worth here,',
     'and enough of them will truncate the reply before the list is finished.',
+    ...(reasonTag
+      ? [`Write every reason in ${languageName(reasonTag)}. Name each title as you otherwise would; only the reasons change language.`]
+      : []),
   ].join('\n');
 }
 
@@ -310,78 +342,10 @@ function isAnimeTitle(hit: any, kind: 'movie' | 'series', genres: Genres): boole
   return isAnime(hit, kind === 'series' ? genres.series : genres.movie);
 }
 
-function closestYear<T>(entries: T[], yearOf: (entry: T) => number, year?: number): T | undefined {
-  if (!year) return entries[0];
-  return entries.find((entry) => yearOf(entry) === year)
-    ?? entries.find((entry) => yearOf(entry) && Math.abs(yearOf(entry) - year) <= 1);
-}
-
-function comparable(title: string): string {
-  return title.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-}
-
-async function matchOnLumiere(pick: Suggestion, config: any): Promise<any | null> {
-  const { lumiereApiBase }: any = require('../lumiereLists');
-  const base = lumiereApiBase();
-  if (!base) return null;
-  const { getSetting }: any = require('../../lib/settingsService');
-  const { fetchLumiereSearch }: any = require('../lumiereSearch');
-  const { cacheWrapGlobal }: any = require('../../lib/getCache');
-  const type = pick.kind === 'series' ? 'series' : 'movie';
-  const timeoutMs = parseInt(getSetting('LUMIERE_SEARCH_TIMEOUT_MS'), 10) || 5000;
-  const ttl = parseInt(getSetting('LUMIERE_SEARCH_TTL_SECONDS'), 10);
-  const search = () => fetchLumiereSearch(base, type, pick.title, 10, timeoutMs);
-  const results: Array<{ imdbId: string; year: number | null; title?: string; originalTitle?: string; akas?: string[] }> = (ttl > 0
-    ? await cacheWrapGlobal(`recommendations:lumiere:v2:${type}:${pick.title.toLowerCase().trim()}`, search, ttl)
-    : await search()) || [];
-  const wanted = comparable(pick.title);
-  const yearOf = (entry: (typeof results)[number]) => entry.year || 0;
-  const named = results.filter((entry) => [entry.title, entry.originalTitle, ...(entry.akas ?? [])].some((title) => title && comparable(title) === wanted));
-  const match = closestYear(named, yearOf, pick.year)
-    ?? named.find((entry) => (entry.akas ?? []).some((title) => comparable(title) === wanted))
-    ?? closestYear(results, yearOf, pick.year);
-  if (!match) return null;
-
-  const { find }: any = require('../../lib/getTmdb');
-  const found = await cacheWrapGlobal(
-    `recommendations:find:${match.imdbId}`,
-    () => find({ id: match.imdbId, external_source: 'imdb_id' }, config),
-    envInt('RECOMMENDATION_FACT_TTL', 30 * 24 * 60 * 60, 60),
-    {
-      resultClassifier: (result: any) => (result?.movie_results?.length || result?.tv_results?.length
-        ? { type: 'SUCCESS', ttl: null }
-        : { type: 'EMPTY_RESULT', ttl: 60 * 60 }),
-    },
-  );
-  const hit = (pick.kind === 'series' ? found?.tv_results : found?.movie_results)?.[0];
-  return hit?.id ? { hit, imdbId: match.imdbId } : null;
-}
-
-async function searchTmdb(pick: Suggestion, config: any): Promise<any | null> {
-  const { searchMovie, searchTv }: any = require('../../lib/getTmdb');
-  const params: any = { query: pick.title, include_adult: false };
-  if (pick.year) params[pick.kind === 'series' ? 'first_air_date_year' : 'year'] = pick.year;
-
-  const response = pick.kind === 'series'
-    ? await searchTv(params, config)
-    : await searchMovie(params, config);
-
-  const hit = (response?.results || [])[0];
-  if (hit?.id || !pick.year) return hit?.id ? hit : null;
-  const loose = pick.kind === 'series'
-    ? await searchTv({ query: pick.title, include_adult: false }, config)
-    : await searchMovie({ query: pick.title, include_adult: false }, config);
-  const yearOf = (entry: any) => Number(String(entry.release_date || entry.first_air_date || '').slice(0, 4));
-  return closestYear((loose?.results || []).filter((entry: any) => entry?.id), yearOf, pick.year) ?? null;
-}
-
 async function resolveSuggestion(pick: Suggestion, config: any, genres: Genres): Promise<any | null> {
   try {
-    const lumiere = await matchOnLumiere(pick, config).catch((error: any) => {
-      logger.debug(`LumiereDB could not match "${pick.title}": ${error.message}`);
-      return null;
-    });
-    const hit = lumiere?.hit ?? await searchTmdb(pick, config);
+    const matched = await matchTitle(pick, config);
+    const hit = matched?.hit;
     if (!hit?.id) {
       logger.debug(`No match for "${pick.title}" (${pick.year ?? 'no year'}, ${pick.kind})`);
       return null;
@@ -389,8 +353,8 @@ async function resolveSuggestion(pick: Suggestion, config: any, genres: Genres):
 
     return {
       tmdbId: hit.id,
-      imdbId: lumiere?.imdbId,
-      matchedBy: lumiere ? 'lumiere' : 'tmdb',
+      imdbId: matched?.imdbId,
+      matchedBy: matched?.matchedBy,
       kind: pick.kind,
       anime: isAnimeTitle(hit, pick.kind, genres),
       // Kept from the search we already ran. TMDB counts are a fraction of
@@ -418,11 +382,15 @@ async function resolveSuggestion(pick: Suggestion, config: any, genres: Genres):
  */
 /** Keyed by every input that changes the answer. */
 export function picksKey(config: any, userUUID: string, kind: RecommendKind, want = DEFAULT_WANT): string {
-  const { resolveProvider, reasoningEffort, RECOMMENDATION_EPOCH }: any = require('./provider');
+  const { resolveProvider, reasoningEffort, reasonLanguage, RECOMMENDATION_EPOCH }: any = require('./provider');
   const chosen = resolveProvider(config);
   const { resolveSources, viewerKey }: any = require('./history');
   const sources = resolveSources(config).choice;
-  return `recommendations:picks:v${RECOMMENDATION_EPOCH}:${viewerKey(config, userUUID)}:${kind}:${want}:${sources}:${chosen?.provider || 'none'}:${chosen?.model || 'none'}:${chosen?.webSearch ? 'web' : 'offline'}:${reasoningEffort(config)}`;
+  const key = `recommendations:picks:v${RECOMMENDATION_EPOCH}:${viewerKey(config, userUUID)}:${kind}:${want}:${sources}:${chosen?.provider || 'none'}:${chosen?.model || 'none'}:${chosen?.webSearch ? (chosen.webSource ? `web:${chosen.webSource.engine.id}` : 'web') : 'offline'}:${reasoningEffort(config)}`;
+  // English is left off so rows written before reasons followed the language
+  // keep their key and are not rebuilt.
+  const language = reasonLanguage(config);
+  return language ? `${key}:${language}` : key;
 }
 
 export async function recommend(
@@ -433,7 +401,7 @@ export async function recommend(
   want = DEFAULT_WANT
 ): Promise<any[]> {
   const { cacheWrapGlobal }: any = require('../../lib/getCache');
-  const { resolveProvider, reasoningEffort, refreshTtl }: any = require('./provider');
+  const { resolveProvider, reasoningEffort, refreshTtl, reasonLanguage }: any = require('./provider');
   const chosen = resolveProvider(config);
   const key = picksKey(config, userUUID, kind, want);
   const ttl = refreshTtl(config);
@@ -458,7 +426,7 @@ export async function recommend(
     // ranking prompt too, but the query it derives from twenty thousand
     // characters of JSON instructions is a poor one, and it is billed per
     // request: a plain question is a better search and is asked once a day.
-    const recent = searchMode ? await fetchRecent(profile, kind, chosen, config) : '';
+    const recent = searchMode ? await fetchRecent(profile, kind, chosen, config, userUUID) : '';
     const { generateContent } = require(clientPath);
 
     // Asking for extra covers the ones that will not resolve or are already watched.
@@ -468,9 +436,9 @@ export async function recommend(
       // The search happened in the pass above and its answer is in the prompt,
       // so this call reads context rather than paying to search again.
       model: recent ? String(model).replace(/:online$/, '') : model,
-      prompt: buildPrompt(profile, kind, exclude, asked, watched, searchMode, recent),
+      prompt: buildPrompt(profile, kind, exclude, asked, watched, searchMode, recent, reasonLanguage(config)),
       systemPrompt: systemPrompt(searchMode),
-      timeout: 90000,
+      timeout: envInt('RECOMMENDATION_PICKS_TIMEOUT', 90, 5) * 1000,
       maxTokens: replyBudget(asked, reasoningEffort(config)),
       reasoningEffort: reasoningEffort(config),
     });
@@ -538,7 +506,57 @@ export async function recommend(
 
   // Rewriting this before it expires is the shared refresh-ahead's job, one
   // layer up: a page rebuild re-runs this build with the source cache bypassed.
-  return cacheWrapGlobal(key, build, ttl, { sourceList: true });
+  const { classifyResult }: any = require('../../lib/getCache');
+  const { runWithSourceRefetch, sourceRefetchRequested }: any = require('../../lib/cacheSourceRefetch');
+  const keep: any = require('./keep');
+  const refetch = sourceRefetchRequested();
+  let built = false;
+  let held = false;
+  const picks = await cacheWrapGlobal(key, async () => {
+    if (!refetch) {
+      // A lapsed row keeps its last picks while a rebuild runs, rather than waiting on the model.
+      const last = await keep.readLastPicks(key);
+      if (last) {
+        held = true;
+        if (await keep.rebuildDue(key)) {
+          void runWithSourceRefetch(() => recommend(config, userUUID, profile, kind, want))
+            .catch((error: any) => logger.warn(`Could not rebuild ${kind} picks for ${userUUID}: ${error?.message || error}`));
+        }
+        return last;
+      }
+    }
+    let result: any[] = [];
+    let failure: any = null;
+    try {
+      result = await build();
+    } catch (error: any) {
+      failure = error;
+    }
+    if (result.length) {
+      built = true;
+      await keep.writeLastPicks(key, result, ttl);
+      if (refetch) await keep.noteRebuild(key, true);
+      return result;
+    }
+    if (refetch) {
+      // A rebuild that fails or finds nothing keeps the picks it was meant to replace.
+      await keep.noteRebuild(key, false);
+      const kept = await keep.heldPicks(key, ttl);
+      if (kept) {
+        held = true;
+        logger.warn(`Kept the last ${kind} picks for ${userUUID}: ${failure ? failure.message || failure : 'the rebuild found nothing'}`);
+        return kept;
+      }
+    }
+    if (failure) throw failure;
+    built = true;
+    return result;
+  }, ttl, {
+    sourceList: true,
+    resultClassifier: (result: any, error: any, cacheKey: string) => (held ? { type: 'SKIP_CACHE', ttl: 0 } : classifyResult(result, error, cacheKey)),
+  });
+  if (built) await require('./refresh').bumpRowStamp(require('./history').viewerKey(config, userUUID));
+  return picks;
 }
 
 module.exports = { recommend, parsePicks, eraBrief, picksKey };

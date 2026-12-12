@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 require("dotenv").config();
 const Utils = require("../utils/parseProps");
 const moviedb = require("./getTmdb");
@@ -16,7 +18,7 @@ const { isAnime: isAnimeFunc } = require('../utils/isAnime');
 const { tmdbImageUrl, tmdbLogoSize, tmdbBackdropSize, tmdbLandscapeSize, tmdbPosterSize } = require('../utils/tmdbImageSize');
 const e = require("express");
 const { resolveAllIds } = require('./id-resolver');
-const { cacheWrapMeta, cacheWrapJikanApi, cacheWrapGlobal } = require('./getCache');
+const { cacheWrapMeta, cacheWrapGlobal } = require('./getCache');
 const { deriveStabilityStamp } = require('./metaColdStore');
 function CATALOG_TTL() { return parseInt(process.env.CATALOG_TTL || 1 * 24 * 60 * 60, 10); }
 const kitsu = require('./kitsu');
@@ -27,6 +29,7 @@ const idMappings = require('./id-mappings.js');
 const { withEpisodeOrder } = require('../utils/episodeOrder');
 const { buildCertificationMap } = require('../utils/contentRating');
 const { tmdbDetails, tvdbSeriesDetails, tvdbMovieDetails, tvmazeDetails, jikanDetails } = require('./metaDetails');
+const { resolveSeriesRuntime } = require('./tmdbSeriesRuntime');
 
 
 const logger = consola.withTag('Meta');
@@ -363,17 +366,56 @@ function tmdbLocalizedText(data, kind, language) {
   };
 }
 
+const NO_PROVIDER_ART = { poster: null, background: null, logo: null, landscape: null };
+
+// The meta provider's own art picked again under this profile's art language policy.
+async function providerArtUnderPolicy({ metaProvider, mediaType, ids, originalLanguage, originCountries, wanted }, config) {
+  const want = (name) => wanted.includes(name);
+  if (metaProvider === 'tmdb' && ids.tmdbId) {
+    const batch = mediaType === 'movie' ? Utils.getTmdbMovieArtBatch : Utils.getTmdbSeriesArtBatch;
+    const [art = {}, landscape] = await Promise.all([
+      want('poster') || want('background') || want('logo') ? batch(ids.tmdbId, config, false, originalLanguage, originCountries) : undefined,
+      want('landscapePoster') ? batch(ids.tmdbId, config, true, originalLanguage, originCountries) : null,
+    ]);
+    return {
+      poster: want('poster') ? art.poster : null,
+      background: want('background') ? art.background : null,
+      logo: want('logo') ? art.logo : null,
+      landscape: landscape?.background || null,
+    };
+  }
+  if (metaProvider === 'tvdb' && ids.tvdbId) {
+    const get = mediaType === 'movie'
+      ? { poster: tvdb.getMoviePoster, background: tvdb.getMovieBackground, logo: tvdb.getMovieLogo }
+      : { poster: tvdb.getSeriesPoster, background: tvdb.getSeriesBackground, logo: tvdb.getSeriesLogo };
+    const movieBackground = async () => findArtwork((await tvdb.getMovieExtended(ids.tvdbId, config))?.artworks, 15, null, config) || null;
+    const [poster, background, logo, landscape] = await Promise.all([
+      want('poster') ? get.poster(ids.tvdbId, config) : null,
+      want('background') ? (mediaType === 'movie' ? movieBackground() : get.background(ids.tvdbId, config)) : null,
+      want('logo') ? get.logo(ids.tvdbId, config) : null,
+      want('landscapePoster') ? get.background(ids.tvdbId, config, true) : null,
+    ]);
+    return { poster, background, logo, landscape };
+  }
+  return NO_PROVIDER_ART;
+}
+
 // The art a builder would have chosen for this configuration. Mirrors the builders' dispatch.
 async function resolveArtworkForProfile({ type, ids, metaProvider, providerArt, wanted = ALL_ART }, config) {
   const mediaType = type === 'movie' ? 'movie' : 'series';
   const fits = providerArtFitsPolicy(metaProvider, providerArt, config);
-  const own = fits ? providerArt : { poster: null, background: null, logo: null, landscape: null };
+  // Art picked under another policy is picked again under this one, as its build would.
+  const repick = !fits && !!providerArt.policy && !!(metaProvider === 'tmdb' ? ids.tmdbId : ids.tvdbId);
+  const ownWanted = providerArt.anime ? wanted.filter((name) => name === 'poster' || name === 'background') : wanted;
+  const own = fits ? providerArt
+    : repick ? await providerArtUnderPolicy({ metaProvider, mediaType, ids, originalLanguage: providerArt.originalLanguage, originCountries: providerArt.originCountries, wanted: ownWanted }, config)
+    : NO_PROVIDER_ART;
   if (providerArt.anime) {
     const art = await getAnimeArtwork(ids, config, own.poster, own.background, mediaType);
     return { poster: art.poster, background: art.background, logo: art.logo, landscapePosterUrl: art.landscapePosterUrl };
   }
 
-  const base = { tmdbId: ids.tmdbId, tvdbId: ids.tvdbId, imdbId: ids.imdbId, metaProvider: fits ? metaProvider : null, originalLanguage: providerArt.originalLanguage };
+  const base = { tmdbId: ids.tmdbId, tvdbId: ids.tvdbId, imdbId: ids.imdbId, metaProvider: fits || repick ? metaProvider : null, originalLanguage: providerArt.originalLanguage };
   const get = mediaType === 'movie'
     ? { poster: Utils.getMoviePoster, background: Utils.getMovieBackground, logo: Utils.getMovieLogo }
     : { poster: Utils.getSeriesPoster, background: Utils.getSeriesBackground, logo: Utils.getSeriesLogo };
@@ -1194,7 +1236,7 @@ async function getAnimeMeta(preferredProvider, stremioId, language, config, user
       logger.debug(`[AnimeMeta] Using provider 'mal' for ${stremioId}`);
       const [details, characters, episodes] = await Promise.all([
         jikan.getAnimeDetailsCached(allIds.malId),
-        includeVideos ? cacheWrapJikanApi(`anime-characters-${allIds.malId}`, () => jikan.getAnimeCharacters(allIds.malId), null) : null,
+        includeVideos ? jikan.getAnimeCharactersCached(allIds.malId) : null,
         includeVideos ? jikan.getAnimeEpisodes(allIds.malId) : null,
       ]);
       if (!details) {
@@ -1481,17 +1523,18 @@ async function buildTmdbMovieResponse(stremioId, movieData, language, config, us
   if (!credits) {
     credits = { cast: [], crew: [] };
   }
+  const originCountries = Utils.tmdbOriginCountries(movieData);
   const images = await Utils.mergeTmdbOriginalLanguageImages('movie', tmdbId, rawImages, originalLanguage, langCode, config);
-  const selectedPoster = Utils.selectTmdbImageByLang(images?.posters, config, 'iso_639_1', originalLanguage);
+  const selectedPoster = Utils.selectTmdbImageByLang(images?.posters, config, 'iso_639_1', originalLanguage, originCountries);
   const tmdbPosterUrl = selectedPoster?.file_path ? tmdbImageUrl(tmdbPosterSize(), selectedPoster?.file_path) : poster_path ? tmdbImageUrl(tmdbPosterSize(), poster_path) : `${host}/missing_poster.png`;
   const selectedBg = images?.backdrops?.find(b => b.iso_639_1 === 'xx')
     || images?.backdrops?.find(b => b.iso_639_1 === null)
     || images?.backdrops?.find(b => b.iso_639_1 === langCode)
     || images?.backdrops?.[0];
-  const selectedLandscapePoster = Utils.selectTmdbImageByLang(images?.backdrops, config, 'iso_639_1', originalLanguage);
+  const selectedLandscapePoster = Utils.selectTmdbImageByLang(images?.backdrops, config, 'iso_639_1', originalLanguage, originCountries);
   const tmdbLandscapePosterUrl = selectedLandscapePoster?.file_path ? tmdbImageUrl(tmdbLandscapeSize(selectedLandscapePoster?.width), selectedLandscapePoster?.file_path) : null;
   const tmdbBackgroundUrl = selectedBg?.file_path ? tmdbImageUrl(tmdbBackdropSize(selectedBg?.width), selectedBg?.file_path) : backdrop_path ? tmdbImageUrl(tmdbBackdropSize(), backdrop_path) : null;
-  const selectedLogo = Utils.selectTmdbImageByLang(images?.logos, config, 'iso_639_1', originalLanguage);
+  const selectedLogo = Utils.selectTmdbImageByLang(images?.logos, config, 'iso_639_1', originalLanguage, originCountries);
   let tmdbLogoUrl = selectedLogo?.file_path ? tmdbImageUrl(tmdbLogoSize(selectedLogo?.width), selectedLogo?.file_path) : null;
 
   let poster, background, logoUrl, imdbRatingValue, landscapePosterUrl;
@@ -1576,7 +1619,7 @@ async function buildTmdbMovieResponse(stremioId, movieData, language, config, us
     imdbRating,
     poster: Utils.isPosterRatingEnabled(config) ? posterProxyUrl : poster,
     _rawPosterUrl: _rawPosterUrl,
-    _providerArt: { poster: tmdbPosterUrl, background: tmdbBackgroundUrl, logo: tmdbLogoUrl, landscape: tmdbLandscapePosterUrl, originalLanguage, anime: isAnime, policy: artPolicyOf(config) },
+    _providerArt: { poster: tmdbPosterUrl, background: tmdbBackgroundUrl, logo: tmdbLogoUrl, landscape: tmdbLandscapePosterUrl, originalLanguage, originCountries, anime: isAnime, policy: artPolicyOf(config) },
     background: background,
     landscapePoster: landscapePosterUrl,
     logo: processLogo(logoUrl),
@@ -1612,17 +1655,18 @@ async function buildTmdbSeriesResponse(stremioId, seriesData, language, config, 
   }
   const langCode = language.split('-')[0];
 
+  const originCountries = Utils.tmdbOriginCountries(seriesData);
   const images = await Utils.mergeTmdbOriginalLanguageImages('tv', tmdbId, rawImages, originalLanguage, langCode, config);
-  const selectedPoster = Utils.selectTmdbImageByLang(images?.posters, config, 'iso_639_1', originalLanguage);
+  const selectedPoster = Utils.selectTmdbImageByLang(images?.posters, config, 'iso_639_1', originalLanguage, originCountries);
   const tmdbPosterUrl = selectedPoster?.file_path ? tmdbImageUrl(tmdbPosterSize(), selectedPoster?.file_path) : poster_path ? tmdbImageUrl(tmdbPosterSize(), poster_path) : `${host}/missing_poster.png`;
   const selectedBg = images?.backdrops?.find(b => b.iso_639_1 === 'xx')
     || images?.backdrops?.find(b => b.iso_639_1 === null)
     || images?.backdrops?.find(b => b.iso_639_1 === langCode)
     || images?.backdrops?.[0];
-  const selectedLandscapePoster = Utils.selectTmdbImageByLang(images?.backdrops, config, 'iso_639_1', originalLanguage);
+  const selectedLandscapePoster = Utils.selectTmdbImageByLang(images?.backdrops, config, 'iso_639_1', originalLanguage, originCountries);
   const tmdbLandscapePosterUrl = selectedLandscapePoster?.file_path ? tmdbImageUrl(tmdbLandscapeSize(selectedLandscapePoster?.width), selectedLandscapePoster?.file_path) : null;
   const tmdbBackgroundUrl = selectedBg?.file_path ? tmdbImageUrl(tmdbBackdropSize(selectedBg?.width), selectedBg?.file_path) : backdrop_path ? tmdbImageUrl(tmdbBackdropSize(), backdrop_path) : null;
-  const selectedLogo = Utils.selectTmdbImageByLang(images?.logos, config, 'iso_639_1', originalLanguage);
+  const selectedLogo = Utils.selectTmdbImageByLang(images?.logos, config, 'iso_639_1', originalLanguage, originCountries);
   let tmdbLogoUrl = selectedLogo?.file_path ? tmdbImageUrl(tmdbLogoSize(selectedLogo?.width), selectedLogo?.file_path) : null;
   let poster, background, logoUrl, imdbRatingValue, landscapePosterUrl;
 
@@ -1671,10 +1715,11 @@ async function buildTmdbSeriesResponse(stremioId, seriesData, language, config, 
     if (season.poster_path) tmdbSeasonPosters[season.season_number] = tmdbImageUrl(tmdbPosterSize(), season.poster_path);
   });
 
+  let loadedSeasonDetails = null;
   if(includeVideos) {
     const seasonToKitsuIdMap = new Map();
     const seasonToImdbIdMap = new Map();
-    
+
     if (kitsuId && idProvider === 'kitsu') {
       const officialSeasons = (seasons || [])
         .filter(season => season.season_number > 0 && season.episode_count > 0)
@@ -1719,6 +1764,7 @@ async function buildTmdbSeriesResponse(stremioId, seriesData, language, config, 
           seasonDetails.push(seasonData);
         });
     });
+    loadedSeasonDetails = seasonDetails;
     const isAnimeContent = isAnimeFunc(seriesData, seriesData.genres) || kitsuId || malId;
     logger.debug(`[TmdbSeriesMeta] isAnimeContent: ${isAnimeContent}`);
     
@@ -1957,7 +2003,7 @@ async function buildTmdbSeriesResponse(stremioId, seriesData, language, config, 
     
     videos = (await Promise.all(videosPromises)).filter(Boolean);
   }
-  const runtime = seriesData.episode_run_time?.[0] ?? seriesData.last_episode_to_air?.runtime ?? seriesData.next_episode_to_air?.runtime ?? null;
+  const runtime = await resolveSeriesRuntime(seriesData, loadedSeasonDetails);
   let overview = seriesData.overview;
   overview = Utils.processOverviewTranslations(seriesData.translations, language, overview);
   let finalName = seriesData.name;
@@ -2008,7 +2054,7 @@ async function buildTmdbSeriesResponse(stremioId, seriesData, language, config, 
     imdbRating,
     poster: Utils.isPosterRatingEnabled(config) ? posterProxyUrl : poster,
     _rawPosterUrl: _rawPosterUrl,
-    _providerArt: { poster: tmdbPosterUrl, background: tmdbBackgroundUrl, logo: tmdbLogoUrl, landscape: tmdbLandscapePosterUrl, originalLanguage, anime: isAnime, policy: artPolicyOf(config) },
+    _providerArt: { poster: tmdbPosterUrl, background: tmdbBackgroundUrl, logo: tmdbLogoUrl, landscape: tmdbLandscapePosterUrl, originalLanguage, originCountries, anime: isAnime, policy: artPolicyOf(config) },
     background: background,
     landscapePoster: landscapePosterUrl,
     logo: logoUrl,
@@ -2035,6 +2081,7 @@ async function buildTvdbMovieResponse(stremioId, movieData, language, config, us
   let kitsuId = allIds?.kitsuId;
   let imdbId = allIds?.imdbId;
   let tmdbId = allIds?.tmdbId;
+  const prefersImdb = isAnime && !!config.mal?.useImdbIdForCatalogAndSearch;
   kitsuId = kitsuId || idMapper.getMappingByTmdbId(tmdbId, 'movie')?.kitsu_id;
 
   const { year, image: tvdbPosterPath, remoteIds, characters } = movieData;
@@ -2131,7 +2178,7 @@ async function buildTvdbMovieResponse(stremioId, movieData, language, config, us
   }));
   
   const { trailers: allTrailers } = Utils.parseTvdbTrailers(movieData.trailers, translatedName);
-  const trailers = Utils.pickTrailersByLanguage(allTrailers, langCode3);
+  const trailers = Utils.selectTvdbTrailersByLanguage(allTrailers, langCode3, language);
 
   if(!logoUrl && imdbId && await imdb.metahubImageExists(imdbId, 'logo')){
     logoUrl =  imdb.getLogoFromImdb(imdbId);
@@ -2156,7 +2203,8 @@ async function buildTvdbMovieResponse(stremioId, movieData, language, config, us
  
   //console.log(tvdbShow.artworks?.find(a => a.type === 2)?.image);
   return {
-    id: isAnime ? config.mal?.useImdbIdForCatalogAndSearch ? imdbId : stremioId : imdbId || stremioId,
+    id: isAnime && !(prefersImdb && imdbId) ? stremioId : imdbId || stremioId,
+    ...(prefersImdb && !imdbId ? { _awaitingImdb: true } : {}),
     type: 'movie',
     _metaProvider: 'tvdb',
     keywords: tmdbKeywords,
@@ -2300,6 +2348,7 @@ async function buildTvdbSeriesResponse(stremioId, tvdbShow, tvdbEpisodes, langua
   const malId = allIds?.malId;
   const castCount = config.castCount;
   imdbId = imdbId || tvdbShow.remoteIds?.find(id => id.sourceName === 'IMDB')?.id
+  const prefersImdb = isAnime && !!config.mal?.useImdbIdForCatalogAndSearch;
 
   // Get artwork based on art provider preference
   const tvdbPosterUrl = findArtwork(tvdbShow.artworks, 2, langCode3, config) || `${host}/missing_poster.png`;
@@ -2389,7 +2438,7 @@ async function buildTvdbSeriesResponse(stremioId, tvdbShow, tvdbEpisodes, langua
   }));
 
   const { trailers: allTrailers } = Utils.parseTvdbTrailers(tvdbShow.trailers, translatedName);
-  const trailers = Utils.pickTrailersByLanguage(allTrailers, langCode3);
+  const trailers = Utils.selectTvdbTrailersByLanguage(allTrailers, langCode3, language);
 
 
 
@@ -2454,6 +2503,10 @@ async function buildTvdbSeriesResponse(stremioId, tvdbShow, tvdbEpisodes, langua
     }
     
     
+    // Without an IMDb id, an anime under the IMDb provider numbers its episodes by the id it was asked by, as its meta id does.
+    const askedEpisodeIds = isAnime && !imdbId && idProvider !== 'kitsu' && idProvider !== 'mal'
+      ? (stremioId.startsWith('mal:') ? 'mal' : stremioId.startsWith('kitsu:') ? 'kitsu' : null)
+      : null;
     const nowMs = Date.now();
     videos = await Promise.all(
       episodeList.map(async (episode) => {
@@ -2487,7 +2540,7 @@ async function buildTvdbSeriesResponse(stremioId, tvdbShow, tvdbEpisodes, langua
           if (episode.seasonNumber === 0) {
             episodeId = `${imdbId || `tvdb:${tvdbId}`}:0:${episode.number}`;
           } 
-          else if (idProvider === 'kitsu' && isAnime) {
+          else if ((idProvider === 'kitsu' && isAnime) || askedEpisodeIds === 'kitsu') {
             if ((config.tvdbSeasonType === 'default' || config.tvdbSeasonType === 'official')){
               const anidbEpisodeInfo = await resolveAnidbEpisodeFromTvdbEpisode(tvdbId, episode.seasonNumber, episode.number);
               if (anidbEpisodeInfo) {
@@ -2512,7 +2565,7 @@ async function buildTvdbSeriesResponse(stremioId, tvdbShow, tvdbEpisodes, langua
               }
             }
           }
-          else if(idProvider === 'mal' && !config.mal?.useImdbIdForCatalogAndSearch) {
+          else if((idProvider === 'mal' && (!config.mal?.useImdbIdForCatalogAndSearch || (prefersImdb && !imdbId))) || askedEpisodeIds === 'mal') {
             if ((config.tvdbSeasonType === 'default' || config.tvdbSeasonType === 'official')){
               const anidbEpisodeInfo = await resolveAnidbEpisodeFromTvdbEpisode(tvdbId, episode.seasonNumber, episode.number);
               if (anidbEpisodeInfo) {
@@ -2606,7 +2659,8 @@ async function buildTvdbSeriesResponse(stremioId, tvdbShow, tvdbEpisodes, langua
   //console.log(tvdbShow.artworks?.find(a => a.type === 2)?.image);
   logger.debug(`[TvdbSeriesMeta] imdbId: ${imdbId}, stremioId: ${stremioId}`);
   const meta = {
-    id: isAnime ? config.mal?.useImdbIdForCatalogAndSearch ? imdbId : stremioId : imdbId || stremioId,
+    id: isAnime && !(prefersImdb && imdbId) ? stremioId : imdbId || stremioId,
+    ...(prefersImdb && !imdbId ? { _awaitingImdb: true } : {}),
     type: 'series',
     _metaProvider: 'tvdb',
     keywords: tmdbKeywords,

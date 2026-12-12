@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
+// Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import React, { useState, useMemo, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import { motion } from 'framer-motion';
@@ -23,6 +25,7 @@ import { CacheTTLField } from '@/components/CacheTTLField';
 import { useConfig } from '@/contexts/ConfigContext';
 import type { CatalogConfig } from '@/contexts/config';
 import { mergedSourcesShape } from '@/lib/posterShape';
+import { isMovieLensExploreId } from '@/lib/movielensCatalogIds';
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, TouchSensor, useSensor, useSensors, DragEndEvent } from '@dnd-kit/core';
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -44,7 +47,7 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { streamingServices, regions } from "@/data/streamings";
-import { consumeCollectionBuilderRequest } from '@/lib/settingsRoute';
+import { consumeCollectionBuilderRequest, consumeIntegrationDialogRequest, OPEN_INTEGRATION_EVENT, type IntegrationDialog } from '@/lib/settingsRoute';
 import { allCatalogDefinitions, isJikanCatalog } from '@/data/catalogs';
 import { resolveCatalogTTL, minCacheTTLFor, hasEditableCacheTTL, formatTTL } from '@/lib/catalogTTL';
 import { GenreSelection } from '@/data/genres';
@@ -360,6 +363,9 @@ function reconcileMergedReferences(catalogs: CatalogConfig[]): CatalogConfig[] {
 
 import { sourceBadgeStyles, sourceBadgeLabels } from '@/lib/sourceBadges';
 import { supportsMdblistScoreFilters } from '@/utils/catalogUtils';
+import { MERGE_MODES, MERGED_CATALOG_MODE, type MergeMode } from '@shared/mergeModes';
+import { MergeModePicker } from '@/components/MergeModePicker';
+import { sourceFilterOptions } from '@shared/mergeSourceFilter';
 
 
 
@@ -383,7 +389,7 @@ function PosterShapeField({ value, onChange }: { value: 'poster' | 'landscape'; 
 
 const MDBListSettingsDialog = ({ catalog, isOpen, onClose }: { catalog: CatalogConfig, isOpen: boolean, onClose: () => void }) => {
   const { setConfig, catalogTTL, config } = useConfig();
-  const [sort, setSort] = useState<'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerbert' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default'>((catalog.sort as any) || 'default');
+  const [sort, setSort] = useState<'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerebert' | 'sort_title' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default'>((catalog.sort as string) === 'rogerbert' ? 'rogerebert' : (catalog.sort as any) || 'default');
   const [order, setOrder] = useState<'asc' | 'desc'>(catalog.order || 'asc');
   const [cacheTTL, setCacheTTL] = useState<number | null>(catalog.cacheTTL ?? null);
   const [genreSelection, setGenreSelection] = useState<GenreSelection>(catalog.genreSelection || 'standard');
@@ -402,7 +408,7 @@ const MDBListSettingsDialog = ({ catalog, isOpen, onClose }: { catalog: CatalogC
   const isWatchlist = catalog.id.startsWith('mdblist.watchlist');
   const isDiscover = catalog.id.startsWith('mdblist.discover.');
   const minCacheTTL = minCacheTTLFor(catalog.id);
-  const showSortOptions = !isUpNext && !isDiscover;
+  const showSortOptions = !isUpNext && !isDiscover && !catalog.id.startsWith('mdblist.official.');
   const showScoreFilters = supportsMdblistScoreFilters(catalog);
 
   const [posterShape, setPosterShape] = useState<'poster' | 'landscape'>(catalog.metadata?.posterShape === 'landscape' ? 'landscape' : 'poster');
@@ -458,7 +464,7 @@ const MDBListSettingsDialog = ({ catalog, isOpen, onClose }: { catalog: CatalogC
             <>
           <div className="space-y-2">
             <Label>Sort By</Label>
-            <Select value={sort} onValueChange={(value: 'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerbert' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default') => setSort(value)}>
+            <Select value={sort} onValueChange={(value: 'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerebert' | 'sort_title' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default') => setSort(value)}>
               <SelectTrigger>
                 <SelectValue placeholder="Select sort option" />
               </SelectTrigger>
@@ -475,7 +481,7 @@ const MDBListSettingsDialog = ({ catalog, isOpen, onClose }: { catalog: CatalogC
                 <SelectItem value="last_air_date">Last Air Date</SelectItem>
                 <SelectItem value="imdbpopular">IMDB Popular</SelectItem>
                 <SelectItem value="tmdbpopular">TMDB Popular</SelectItem>
-                <SelectItem value="rogerbert">Roger Ebert</SelectItem>
+                <SelectItem value="rogerebert">Roger Ebert</SelectItem>
                 <SelectItem value="rtomatoes">Rotten Tomatoes</SelectItem>
                 <SelectItem value="rtaudience">RT Audience</SelectItem>
                 <SelectItem value="metacritic">Metacritic</SelectItem>
@@ -486,6 +492,7 @@ const MDBListSettingsDialog = ({ catalog, isOpen, onClose }: { catalog: CatalogC
                 <SelectItem value="revenue">Revenue</SelectItem>
                 <SelectItem value="runtime">Runtime</SelectItem>
                 <SelectItem value="title">Title</SelectItem>
+                <SelectItem value="sort_title">Sort Title</SelectItem>
                 <SelectItem value="added">Date Added</SelectItem>
                 <SelectItem value="random">Random</SelectItem>
               </SelectContent>
@@ -1300,6 +1307,9 @@ const MOVIELENS_SORT_OPTIONS = [
   { value: 'userRatedDate', label: 'Your Rating Date' },
 ];
 
+// Sorting by your own rating or rating date only makes sense over titles you rated.
+const MOVIELENS_RATED_ONLY_SORTS = new Set(['userRating', 'userRatedDate']);
+
 const MovieLensSettingsDialog = ({ catalog, isOpen, onClose }: { catalog: CatalogConfig, isOpen: boolean, onClose: () => void }) => {
   const { setConfig, catalogTTL, config } = useConfig();
   const [cacheTTL, setCacheTTL] = useState<number | null>(catalog.cacheTTL ?? null);
@@ -1347,7 +1357,7 @@ const MovieLensSettingsDialog = ({ catalog, isOpen, onClose }: { catalog: Catalo
                   tags: tags.trim() ? tags.trim() : undefined,
                   minYear: Number.isFinite(minYearNum) ? minYearNum : undefined,
                   maxYear: Number.isFinite(maxYearNum) ? maxYearNum : undefined,
-                  includeRated: includeRated ? true : undefined,
+                  includeRated: (includeRated || MOVIELENS_RATED_ONLY_SORTS.has(sortBy)) ? true : undefined,
                   maxDaysAgo: Number.isFinite(maxDaysAgoNum) && maxDaysAgoNum > 0 ? maxDaysAgoNum : undefined,
                 }),
                 hideWatchedTrakt: hideTraktValue,
@@ -1429,9 +1439,17 @@ const MovieLensSettingsDialog = ({ catalog, isOpen, onClose }: { catalog: Catalo
               <div className="flex items-center justify-between">
                 <div className="space-y-0.5">
                   <Label>Include Rated Movies</Label>
-                  <p className="text-xs text-muted-foreground">Show movies you've already rated on MovieLens</p>
+                  <p className="text-xs text-muted-foreground">
+                    {MOVIELENS_RATED_ONLY_SORTS.has(sortBy)
+                      ? 'Always on when sorting by your rating: only movies you rated are shown'
+                      : "Show movies you've already rated on MovieLens"}
+                  </p>
                 </div>
-                <Switch checked={includeRated} onCheckedChange={setIncludeRated} />
+                <Switch
+                  checked={includeRated || MOVIELENS_RATED_ONLY_SORTS.has(sortBy)}
+                  disabled={MOVIELENS_RATED_ONLY_SORTS.has(sortBy)}
+                  onCheckedChange={setIncludeRated}
+                />
               </div>
             </>
           )}
@@ -2791,14 +2809,21 @@ const MergedCatalogCard = ({
   const [newName, setNewName] = useState(catalog.name);
   const [newType, setNewType] = useState(catalog.displayType || catalog.type);
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsMergeMode, setSettingsMergeMode] = useState<'interleaved' | 'sequential' | 'alternating'>(catalog.metadata?.mergeMode || 'interleaved');
+  const [settingsMergeMode, setSettingsMergeMode] = useState<MergeMode>(catalog.metadata?.mergeMode || MERGED_CATALOG_MODE);
   const [settingsPosterShape, setSettingsPosterShape] = useState<'inherit' | 'poster' | 'landscape'>(catalog.metadata?.posterShape || 'inherit');
+  const [settingsBySource, setSettingsBySource] = useState(Boolean(catalog.metadata?.filterBySource));
+  const [settingsLabels, setSettingsLabels] = useState<Record<string, string>>({});
   const sourcesShape = mergedSourcesShape(catalog, allCatalogs);
+  const sourceKey = (source: { catalogId: string; catalogType: string }) => `${source.catalogId}:${source.catalogType}`;
   const openSettings = () => {
-    setSettingsMergeMode(catalog.metadata?.mergeMode || 'interleaved');
+    setSettingsMergeMode(catalog.metadata?.mergeMode || MERGED_CATALOG_MODE);
     setSettingsPosterShape(catalog.metadata?.posterShape || 'inherit');
+    setSettingsBySource(Boolean(catalog.metadata?.filterBySource));
+    setSettingsLabels(Object.fromEntries(sources.map(source => [sourceKey(source), source.label ?? ''])));
     setShowSettings(true);
   };
+  // Named exactly as apps will list them, numbering included.
+  const sourceNames = sourceFilterOptions(sources.map(source => ({ ...source, label: settingsLabels[sourceKey(source)] })), allCatalogs);
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -3003,7 +3028,8 @@ const MergedCatalogCard = ({
               </div>
               <CatalogTagRow catalog={catalog} mode="chips" className="mt-1.5" />
               <p className="mt-1.5 text-xs text-muted-foreground">
-                {sources.length} sources · {catalog.metadata?.mergeMode || 'interleaved'}
+                {sources.length} sources · {catalog.metadata?.mergeMode || MERGED_CATALOG_MODE}
+                {catalog.metadata?.filterBySource ? ' · filter by source' : ''}
                 {' · '}
                 <button
                   type="button"
@@ -3153,16 +3179,66 @@ const MergedCatalogCard = ({
           <div className="space-y-4 pt-2">
             <div>
               <Label>Merge Mode</Label>
-              <Select value={settingsMergeMode} onValueChange={(v: 'interleaved' | 'sequential' | 'alternating') => setSettingsMergeMode(v)}>
+              <Select value={settingsMergeMode} onValueChange={(v: MergeMode) => setSettingsMergeMode(v)}>
                 <SelectTrigger className="mt-1">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="interleaved">Interleaved (A1 B1 A2 B2)</SelectItem>
-                  <SelectItem value="sequential">Sequential (all A, then all B)</SelectItem>
-                  <SelectItem value="alternating">Alternating (page 1 = A, page 2 = B)</SelectItem>
+                  {MERGE_MODES.map(mode => (
+                    <SelectItem key={mode.id} value={mode.id}>{mode.label} ({mode.example})</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
+            </div>
+            <div className="space-y-3 rounded-md border p-3">
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-0.5">
+                  <Label htmlFor={`merge-by-source-${catalog.id}`}>Filter by source</Label>
+                  <p className="text-xs text-muted-foreground">
+                    The filter in apps lists each source by name instead of genres. Picking one shows that source alone, and None shows the whole merge. Genre filtering is off while this is on.
+                  </p>
+                </div>
+                <Switch id={`merge-by-source-${catalog.id}`} checked={settingsBySource} onCheckedChange={setSettingsBySource} />
+              </div>
+              {settingsBySource && sourceNames.length > 0 && (
+                <div className="space-y-2">
+                  <div className="-mx-1 max-h-72 space-y-3 overflow-y-auto px-1 py-1">
+                    {sourceNames.map(option => {
+                      const key = sourceKey(option);
+                      const sourceCatalog = allCatalogs.find(c => c.id === option.catalogId && c.type === option.catalogType);
+                      const catalogName = sourceCatalog?.name || option.catalogId;
+                      const typed = (settingsLabels[key] ?? '').trim();
+                      const fieldId = `merge-source-name-${catalog.id}-${key}`;
+                      return (
+                        <div key={key} className="space-y-1">
+                          <div className="flex items-baseline justify-between gap-3">
+                            <Label htmlFor={fieldId} className="truncate text-xs font-medium">{catalogName}</Label>
+                            <span className="shrink-0 text-[11px] uppercase tracking-wide text-muted-foreground">
+                              {sourceCatalog ? (sourceBadgeLabels[sourceCatalog.source] || sourceCatalog.source) : ''}
+                            </span>
+                          </div>
+                          <Input
+                            id={fieldId}
+                            value={settingsLabels[key] ?? ''}
+                            onChange={e => setSettingsLabels(prev => ({ ...prev, [key]: e.target.value }))}
+                            placeholder={catalogName}
+                            maxLength={80}
+                            className="h-8 text-sm"
+                          />
+                          {option.label !== (typed || catalogName) && (
+                            <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                              {(typed || catalogName).toLowerCase() === 'none'
+                                ? `None stands for the whole merge, so apps show this one as “${option.label}”.`
+                                : `Another source reads the same, so apps show this one as “${option.label}”.`}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs text-muted-foreground">Leave a name empty to use the catalog's own. Names that read alike get their type, or a number when the type is the same.</p>
+                </div>
+              )}
             </div>
             <div className="space-y-2">
               <Label>Poster Shape</Label>
@@ -3181,7 +3257,22 @@ const MergedCatalogCard = ({
             <div className="flex justify-end gap-2">
               <Button variant="outline" onClick={() => setShowSettings(false)}>Cancel</Button>
               <Button onClick={() => {
-                updateCatalog(c => ({ ...c, metadata: { ...c.metadata, mergeMode: settingsMergeMode, posterShape: settingsPosterShape === 'inherit' ? undefined : settingsPosterShape } }));
+                updateCatalog(c => ({
+                  ...c,
+                  metadata: {
+                    ...c.metadata,
+                    mergeMode: settingsMergeMode,
+                    posterShape: settingsPosterShape === 'inherit' ? undefined : settingsPosterShape,
+                    filterBySource: settingsBySource || undefined,
+                    mergedSources: (c.metadata?.mergedSources || []).map(source => {
+                      const label = (settingsLabels[sourceKey(source)] ?? '').trim();
+                      const next = { ...source };
+                      if (label) next.label = label;
+                      else delete next.label;
+                      return next;
+                    }),
+                  },
+                }));
                 setShowSettings(false);
               }}>Save</Button>
             </div>
@@ -3455,7 +3546,7 @@ const SortableCatalogItem = React.memo(({ catalog, onEditDiscover, onCustomize, 
 
   const hasRatingPosters = config.posterRatingProvider !== 'none' && !!(config.apiKeys?.rpdb || config.apiKeys?.topPoster || config.customPosterUrlPattern);
   const isDiscover = catalog.id.includes('.discover.') && !!catalog.metadata?.discover?.formState;
-  const isMovieLensExplore = catalog.source === 'movielens' && catalog.id.startsWith('movielens.explore');
+  const isMovieLensExplore = catalog.source === 'movielens' && isMovieLensExploreId(catalog.id);
   const canDuplicate = isDiscover || isMovieLensExplore;
   const canDelete = true;
 
@@ -4295,12 +4386,26 @@ function CatalogsSettingsContent({
   useEffect(() => {
     if (consumeCollectionBuilderRequest()) setIsCollectionBuilderOpen(true);
   }, []);
+
   const [editingDiscoverCatalog, setEditingDiscoverCatalog] = useState<CatalogConfig | null>(null);
   const [customizeTemplate, setCustomizeTemplate] = useState<CustomizeTemplate | null>(null);
   const [isLetterboxdOpen, setIsLetterboxdOpen] = useState(false);
   const [isTvdbListOpen, setIsTvdbListOpen] = useState(false);
   const [isAniListOpen, setIsAniListOpen] = useState(false);
   const [isMalOpen, setIsMalOpen] = useState(false);
+
+  // Connect on the Watch Tracking tab opens the service's sign-in here.
+  useEffect(() => {
+    const open = (service: IntegrationDialog | null) => {
+      if (service === 'simkl') setIsSimklOpen(true);
+      else if (service === 'anilist') setIsAniListOpen(true);
+      else if (service === 'mal') setIsMalOpen(true);
+    };
+    open(consumeIntegrationDialogRequest());
+    const onRequest = () => open(consumeIntegrationDialogRequest());
+    window.addEventListener(OPEN_INTEGRATION_EVENT, onRequest);
+    return () => window.removeEventListener(OPEN_INTEGRATION_EVENT, onRequest);
+  }, []);
   const [isCustomManifestOpen, setIsCustomManifestOpen] = useState(false);
   const [isStreamingTop10Open, setIsStreamingTop10Open] = useState(false);
   const [isAIOMetadataOpen, setIsAIOMetadataOpen] = useState(false);
@@ -5294,7 +5399,8 @@ function CatalogsSettingsContent({
   const [mergeName, setMergeName] = useState('');
   const [mergeShowInHome, setMergeShowInHome] = useState(true);
   const [mergeDisplayType, setMergeDisplayType] = useState('');
-  const [mergeMode, setMergeMode] = useState<'interleaved' | 'sequential' | 'alternating'>('interleaved');
+  const [mergeMode, setMergeMode] = useState<MergeMode>(MERGED_CATALOG_MODE);
+  const [mergeBySource, setMergeBySource] = useState(false);
 
   const openMergeDialog = () => {
     if (selectedCatalogs.some(c => c.source === 'merged')) {
@@ -5311,6 +5417,7 @@ function CatalogsSettingsContent({
     setMergeShowInHome(true);
     setMergeDisplayType('');
     setMergeMode('interleaved');
+    setMergeBySource(false);
     setShowMergeDialog(true);
   };
 
@@ -5340,7 +5447,7 @@ function CatalogsSettingsContent({
       source: 'merged',
       showInHome: mergeShowInHome,
       displayType: mergeDisplayType.trim() || undefined,
-      metadata: { mergedSources, mergeMode },
+      metadata: { mergedSources, mergeMode, ...(mergeBySource ? { filterBySource: true } : {}) },
     };
 
     setConfig(prev => {
@@ -6001,18 +6108,6 @@ function CatalogsSettingsContent({
         setSelectedProviders={setTempSelectedProviders}
         onSave={handleCloseStreamingDialog}
       />
-      <MDBListIntegration
-        isOpen={isMdbListOpen}
-        onClose={() => setIsMdbListOpen(false)}
-      />
-      <TraktIntegration
-        isOpen={isTraktOpen}
-        onClose={() => setIsTraktOpen(false)}
-      />
-      <SimklIntegration
-        isOpen={isSimklOpen}
-        onClose={() => setIsSimklOpen(false)}
-      />
       <MovieLensIntegration
         isOpen={isMovieLensOpen}
         onClose={() => setIsMovieLensOpen(false)}
@@ -6107,45 +6202,15 @@ function CatalogsSettingsContent({
               />
             </div>
             <div className="space-y-2">
-              <Label>Merge Mode</Label>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMergeMode('interleaved')}
-                  className={`flex-1 rounded-md border p-2.5 text-left transition-colors ${
-                    mergeMode === 'interleaved'
-                      ? 'border-primary bg-primary/10'
-                      : 'border-border hover:border-primary/50'
-                  }`}
-                >
-                  <p className="text-sm font-medium">Interleaved</p>
-                  <p className="text-xs text-muted-foreground">Mix items from all sources (A B A B)</p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMergeMode('sequential')}
-                  className={`flex-1 rounded-md border p-2.5 text-left transition-colors ${
-                    mergeMode === 'sequential'
-                      ? 'border-primary bg-primary/10'
-                      : 'border-border hover:border-primary/50'
-                  }`}
-                >
-                  <p className="text-sm font-medium">Sequential</p>
-                  <p className="text-xs text-muted-foreground">Show all of source A, then B, etc.</p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMergeMode('alternating')}
-                  className={`flex-1 rounded-md border p-2.5 text-left transition-colors ${
-                    mergeMode === 'alternating'
-                      ? 'border-primary bg-primary/10'
-                      : 'border-border hover:border-primary/50'
-                  }`}
-                >
-                  <p className="text-sm font-medium">Alternating</p>
-                  <p className="text-xs text-muted-foreground">Page 1 = A, page 2 = B, cycle</p>
-                </button>
+              <Label id="merge-mode-label">Merge Mode</Label>
+              <MergeModePicker value={mergeMode} onChange={setMergeMode} labelledBy="merge-mode-label" />
+            </div>
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-0.5">
+                <Label htmlFor="merge-by-source">Filter by source</Label>
+                <p className="text-xs text-muted-foreground">Apps list each source by name in place of genres, so one can be shown alone. Names can be changed later in Merge Settings.</p>
               </div>
+              <Switch id="merge-by-source" checked={mergeBySource} onCheckedChange={setMergeBySource} />
             </div>
             <div className="text-xs text-muted-foreground">
               Type preview: <code className="font-mono">{

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { LRUCache } from 'lru-cache';
 import { envInt } from '../../utils/envNumber';
 import redis from '../redisClient';
@@ -25,6 +27,8 @@ export interface SeriesIndex {
   logo?: string | null;
   landscapePoster?: string | null;
   app_extras?: { certification?: string | null };
+  /** Missing on an index stored before genres were kept. */
+  genres?: string[];
   videos: Array<{
     id: string;
     season: number | null;
@@ -90,6 +94,7 @@ function trim(meta: any): SeriesIndex {
     ...(meta.logo ? { logo: String(meta.logo) } : {}),
     ...(meta.landscapePoster ? { landscapePoster: String(meta.landscapePoster) } : {}),
     ...(meta.app_extras?.certification ? { app_extras: { certification: meta.app_extras.certification } } : {}),
+    genres: Array.isArray(meta.genres) ? meta.genres.map(String) : [],
     videos: videos.map((video: any) => ({
       id: String(video?.id ?? ''),
       season: Number.isInteger(video?.season) ? video.season : null,

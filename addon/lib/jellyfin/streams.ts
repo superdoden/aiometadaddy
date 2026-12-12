@@ -1,14 +1,43 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import consola from 'consola';
 import { createHash } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import { envInt } from '../../utils/envNumber';
 import redis from '../redisClient';
-import { streamSubtitleTracks, type FileHints, type SubtitleTrack } from './subtitles';
+import { streamSubtitleTracks, subtitleLanguage, type FileHints, type SubtitleTrack } from './subtitles';
 const buildInfo: any = require('../buildInfo');
+const guard: typeof import('../../utils/outboundGuard') = require('../../utils/outboundGuard');
 
 const logger = consola.withTag('Jellyfin');
 
 const TICKS_PER_MS = 10000;
+
+export type PlayNeed = 'headers' | 'torrent' | 'usenet';
+
+/** What a client's player does beyond fetching a URL, as its PlaybackInfo body says. */
+export type PlaySupport = Partial<Record<PlayNeed, boolean>>;
+
+export const FULL_SUPPORT: PlaySupport = { headers: true, torrent: true, usenet: true };
+
+export function playSupportOf(body: any): PlaySupport {
+  return {
+    headers: body?.EnableRequiredHttpHeaders === true,
+    torrent: body?.EnableTorrents === true,
+    usenet: body?.EnableUsenet === true,
+  };
+}
+
+export interface TorrentRef {
+  infoHash: string;
+  fileIdx?: number;
+  sources?: string[];
+}
+
+export interface UsenetRef {
+  nzbUrl: string;
+  servers: string[];
+}
 
 export interface PlayableStream {
   id: string;
@@ -29,8 +58,14 @@ export interface PlayableStream {
   title: string;
   description: string;
   bingeGroup: string | null;
+  /** What playing it takes beyond fetching its URL, offered only to a client that says it can. */
+  needs: PlayNeed | null;
   needsHeaders: boolean;
   requestHeaders: Record<string, string> | null;
+  torrent: TorrentRef | null;
+  usenet: UsenetRef | null;
+  /** The same release under any debrid service, for SyncPlay members to match on. */
+  release: string | null;
 }
 
 // The stream addon adds what it parsed from a release only for a user agent it knows.
@@ -99,6 +134,29 @@ function containerOf(stream: any): string | null {
   return ext && ext !== 'json' ? ext : null;
 }
 
+const LIVE_CONTAINER = /\.(m3u8|mpd|m2ts|mts|ts|mp4|m4v|mkv|webm|flv|mov|avi)$/i;
+
+// A channel's stream often has a label for a filename, and its binge group names no file at all.
+function channelContainerOf(playable: PlayableStream): string | null {
+  for (const name of [playable.url.split(/[?#]/)[0], playable.filename ?? '']) {
+    const match = LIVE_CONTAINER.exec(name);
+    if (match) return match[1].toLowerCase();
+  }
+  return null;
+}
+
+function hostOf(url: unknown): string {
+  try {
+    return new URL(String(url)).host.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function protocolOf(url: string): string {
+  return /^rtsp:/i.test(url) ? 'Rtsp' : /^rtmps?:/i.test(url) ? 'Rtmp' : 'Http';
+}
+
 // A client fetches the media URL itself, so a stream needing headers is offered
 // only to one that says its player sends a source's RequiredHttpHeaders.
 function needsHeaders(stream: any): boolean {
@@ -134,6 +192,11 @@ export function mediaSourceIdFor(stream: any): string {
   const filename = String(stream?.behaviorHints?.filename || '');
   const parts = [filename, Number.isFinite(size) && size > 0 ? String(size) : ''];
 
+  // Mirrors of one file on different hosts are separate versions. Only direct
+  // HTTP sources: a debrid service may hand out a different download host each time.
+  const host = data?.type === 'http' ? hostOf(stream?.url) : '';
+  if (host) parts.push(host);
+
   // A stream with no filename has nothing stable to be named by, so the text
   // is used with the volatile markers folded out of it.
   if (!filename) {
@@ -144,6 +207,19 @@ export function mediaSourceIdFor(stream: any): string {
   }
 
   return createHash('md5').update(parts.join('\u0000')).digest('hex');
+}
+
+// Unlike mediaSourceIdFor, the service is left out, and so are labels, which
+// differ between addons for the same file.
+export function releaseIdentity(stream: any): string | null {
+  const data = stream?.streamData && typeof stream.streamData === 'object' ? stream.streamData : {};
+  if (data?.torrent?.infoHash) return `ih:${String(data.torrent.infoHash).toLowerCase()}:${data.torrent.fileIdx ?? ''}`;
+  if (typeof data?.nzbUrl === 'string' && data.nzbUrl) return `nzb:${data.nzbUrl}`;
+  if (typeof data?.releaseKey === 'string' && data.releaseKey) return `rk:${data.releaseKey}`;
+  const filename = String(stream?.behaviorHints?.filename || '');
+  if (!filename) return null;
+  const size = Number(stream?.behaviorHints?.videoSize);
+  return `fn:${filename}:${Number.isFinite(size) && size > 0 ? size : ''}`;
 }
 
 /**
@@ -204,6 +280,40 @@ export async function recallDuration(id: string | undefined): Promise<number | n
   }
 }
 
+const releases = new LRUCache<string, string>({
+  max: envInt('JELLYFIN_ISSUED_SOURCE_MAX', 5000, 1),
+  ttl: envInt('JELLYFIN_ISSUED_SOURCE_TTL', 12 * 60 * 60, 60) * 1000,
+});
+
+export function rememberRelease(key: string, identity: string | null): void {
+  if (!key || !identity || releases.get(key) === identity) return;
+  if (!require('./syncplay/settings').syncPlayEnabled()) return;
+  releases.set(key, identity);
+  if (redis) redis.set(`jf:sp:rel:${key}`, identity, 'EX', issuedTtlSeconds()).catch(() => undefined);
+}
+
+export async function recallReleases(keys: string[]): Promise<Array<string | null>> {
+  const found: Array<string | null> = keys.map((key) => releases.get(key) ?? null);
+  const missing = keys.filter((_, i) => found[i] === null);
+  if (!redis || !missing.length) return found;
+  try {
+    const stored: Array<string | null> = await redis.mget(missing.map((key) => `jf:sp:rel:${key}`));
+    let at = 0;
+    return found.map((value, i) => {
+      if (value !== null) return value;
+      const hit = stored[at++] ?? null;
+      if (hit) releases.set(keys[i], hit);
+      return hit;
+    });
+  } catch {
+    return found;
+  }
+}
+
+export async function recallRelease(key: string): Promise<string | null> {
+  return (await recallReleases([key]))[0];
+}
+
 export async function recallIssued(id: string): Promise<string | undefined> {
   const local = issued.get(id);
   if (local) return local;
@@ -249,10 +359,44 @@ function requestHeadersOf(stream: any): Record<string, string> | null {
   return entries.length ? Object.fromEntries(entries) : null;
 }
 
-export function toPlayable(stream: any, allowHeaders = false): PlayableStream | null {
-  if (!stream || typeof stream.url !== 'string' || !stream.url) return null;
-  const headers = needsHeaders(stream);
-  if (headers && !allowHeaders) return null;
+const strings = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && !!entry) : [];
+
+// A private torrent can't be started from its hash.
+function torrentOf(stream: any): TorrentRef | null {
+  if (stream?.url || typeof stream?.infoHash !== 'string' || !stream.infoHash || stream?.streamData?.torrent?.private === true) return null;
+  const sources = strings(stream.sources);
+  return {
+    infoHash: stream.infoHash.toLowerCase(),
+    ...(Number.isInteger(stream.fileIdx) && stream.fileIdx >= 0 ? { fileIdx: stream.fileIdx } : {}),
+    ...(sources.length ? { sources } : {}),
+  };
+}
+
+function usenetOf(stream: any): UsenetRef | null {
+  if (stream?.url || typeof stream?.nzbUrl !== 'string' || !stream.nzbUrl) return null;
+  const servers = strings(stream.servers);
+  return servers.length ? { nzbUrl: stream.nzbUrl, servers } : null;
+}
+
+/** Undefined when any client plays it from its URL, null when no client here plays it. */
+function needOf(stream: any): PlayNeed | null | undefined {
+  if (!stream) return null;
+  if (typeof stream.url === 'string' && stream.url) return needsHeaders(stream) ? 'headers' : undefined;
+  return torrentOf(stream) ? 'torrent' : usenetOf(stream) ? 'usenet' : null;
+}
+
+export function canPlay(stream: any, support: PlaySupport = {}): boolean {
+  const need = needOf(stream);
+  return need === undefined || (need !== null && support[need] === true);
+}
+
+export function toPlayable(stream: any, support: PlaySupport = {}): PlayableStream | null {
+  if (!canPlay(stream, support)) return null;
+  const need = needOf(stream) ?? null;
+  const headers = need === 'headers';
+  const torrent = need === 'torrent' ? torrentOf(stream) : null;
+  const usenet = need === 'usenet' ? usenetOf(stream) : null;
 
   const label = [stream.name, stream.title || stream.description]
     .filter(Boolean)
@@ -262,11 +406,9 @@ export function toPlayable(stream: any, allowHeaders = false): PlayableStream | 
   const id = mediaSourceIdFor(stream);
   const filename = String(stream?.behaviorHints?.filename || '');
   const durationMs = Number.isFinite(Number(stream?.streamData?.duration)) && Number(stream.streamData.duration) > 0 ? Number(stream.streamData.duration) : null;
-  rememberIssued(id, stream.url, durationMs);
-
   return {
     id,
-    url: stream.url,
+    url: torrent ? `magnet:?xt=urn:btih:${torrent.infoHash}` : usenet ? usenet.nzbUrl : stream.url,
     name: label || 'Stream',
     container: containerOf(stream),
     size: Number.isFinite(size) && size > 0 ? size : null,
@@ -279,8 +421,12 @@ export function toPlayable(stream: any, allowHeaders = false): PlayableStream | 
     title: String(stream.name || '').trim(),
     description: String(stream.title || stream.description || '').trim(),
     bingeGroup: typeof stream?.behaviorHints?.bingeGroup === 'string' && stream.behaviorHints.bingeGroup ? stream.behaviorHints.bingeGroup : null,
+    needs: need,
     needsHeaders: headers,
     requestHeaders: headers ? requestHeadersOf(stream) : null,
+    torrent,
+    usenet,
+    release: releaseIdentity(stream),
   };
 }
 
@@ -376,20 +522,24 @@ export async function fetchStreams(
       headers['x-jellyfin-client'] = headerValue(`${client.client}/${client.version}`);
       headers['x-jellyfin-device'] = headerValue(client.device);
     }
-    const response = await fetch(url, { headers, signal: controller.signal });
+    const response = await guard.addonFetch(url, { headers, signal: controller.signal });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       logger.debug(`Streams ${type}/${id} returned ${response.status}`);
       return { streams: [], failure: describeStatus(response.status) };
     }
-    const body: any = await response.json();
+    const body: any = JSON.parse(await guard.readCappedResponse(response, guard.addonFetchMaxBytes()));
     const streams = Array.isArray(body?.streams) ? body.streams : [];
     return streams.length ? { streams } : { streams, failure: 'No streams found for this title' };
   } catch (error: any) {
     logger.warn(`Streams ${type}/${id} failed: ${error?.message || error}`);
     const failure = error?.name === 'AbortError'
       ? `Stream addon did not answer within ${Math.round(requestTimeoutMs() / 1000)}s`
-      : 'Stream addon not reachable';
+      : guard.isRefusedDestination(error)
+        ? 'Stream addon is on a private network this server does not fetch from'
+        : guard.isResponseTooLarge(error)
+          ? 'Stream addon answered with more than this server reads'
+          : 'Stream addon not reachable';
     return { streams: [], failure };
   } finally {
     clearTimeout(timer);
@@ -595,23 +745,27 @@ function buildMediaStreams(playable: PlayableStream): any[] {
 
 export function mediaSourceFor(
   playable: PlayableStream,
-  runtimeTicks: number | null
+  runtimeTicks: number | null,
+  { live = false, channel = live }: { live?: boolean; channel?: boolean } = {}
 ): any {
-  fileOf.set(
-    playable.url,
-    {
-      subtitles: playable.subtitles,
-      hints: { videoHash: playable.videoHash, videoSize: playable.size, filename: playable.filename },
-    },
-    { ttl: subtitleTtlMs() }
-  );
-  return {
-    Protocol: 'Http',
+  if (!live) {
+    fileOf.set(
+      playable.url,
+      {
+        subtitles: playable.subtitles,
+        hints: { videoHash: playable.videoHash, videoSize: playable.size, filename: playable.filename },
+      },
+      { ttl: subtitleTtlMs() }
+    );
+    rememberRelease(playable.id, playable.release);
+  }
+  const source = {
+    Protocol: protocolOf(playable.url),
     Id: playable.id,
     Path: playable.url,
     DirectStreamUrl: playable.url,
     Type: 'Default',
-    Container: playable.container,
+    Container: channel ? channelContainerOf(playable) : playable.container,
     Size: playable.size,
     Name: playable.name,
     IsRemote: true,
@@ -642,11 +796,42 @@ export function mediaSourceFor(
       name: playable.title || playable.name,
       description: playable.description,
       ...(playable.bingeGroup ? { bingeGroup: playable.bingeGroup } : {}),
+      ...(playable.torrent ? { torrent: playable.torrent } : {}),
+      ...(playable.usenet ? { usenet: playable.usenet } : {}),
     },
     DefaultAudioStreamIndex: 1,
     DefaultSubtitleStreamIndex: null,
     HasSegments: false,
   };
+  if (!live) return source;
+  return { ...source, IsInfiniteStream: true, RunTimeTicks: undefined, Container: source.Container ?? (source.Protocol === 'Http' ? 'ts' : undefined) };
+}
+
+export const ORIGINAL_LANGUAGE = 'OriginalLanguage';
+
+export const isOriginalLanguage = (code: unknown): boolean =>
+  typeof code === 'string' && code.trim().toLowerCase() === ORIGINAL_LANGUAGE.toLowerCase();
+
+const sameLanguage = (a: unknown, b: string): boolean =>
+  typeof a === 'string' && !!a && subtitleLanguage(a, languageCode) === subtitleLanguage(b, languageCode);
+
+/**
+ * Clients that offer "original language" audio read it off the source's default audio track.
+ * A release that names only other languages keeps its own; one that names none is taken as the original.
+ */
+export function defaultToOriginalAudio(source: any, playable: PlayableStream, original: string): void {
+  const audio = (Array.isArray(source.MediaStreams) ? source.MediaStreams : []).filter((s: any) => s.Type === 'Audio');
+  if (!audio.length) return;
+  const parsed = playable.parsed || {};
+  if (Array.isArray(parsed.audioTracks) && parsed.audioTracks.length) {
+    const match = audio.find((s: any) => sameLanguage(s.Language, original));
+    if (match) source.DefaultAudioStreamIndex = match.Index;
+    return;
+  }
+  const named = (Array.isArray(parsed.languages) ? parsed.languages : []).map(languageCode).filter(Boolean);
+  if (named.length && !named.some((code: string) => sameLanguage(code, original))) return;
+  const track = audio.find((s: any) => s.Index === source.DefaultAudioStreamIndex) ?? audio[0];
+  track.Language = original;
 }
 
 export function runtimeTicksFrom(meta: any): number | null {

@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { createHash } from 'crypto';
 import { allowsUnrated, hasAgeRatingCap, passesAgeRating, resolveInstallFilters } from '../../utils/ageRating';
 import { normaliseJellyfinId } from './idsCodec';
 import { isPinHash } from './pins';
 import { ACCOUNT_SERVICES, ACCOUNT_SERVICE_LIST, AccountService, accountOwner, credentialOf, trackerConfig, withAccountOwner } from '../accounts';
+import { liveTvPickOf } from './livetv/pick';
 import { viewingWindowOf, type ViewingWindow } from './viewingHours';
 import { withTagExclusions } from '../../utils/tagExclusions';
 
@@ -16,12 +19,15 @@ export interface Profile {
   avatar: string | null;
   /** Profile tags this user is made of; none means every catalog. */
   tags: string[];
+  /** Catalogs and collections carrying any of these are kept from this user, whatever else they carry. */
+  hiddenTags: string[];
   handoffNames: string[];
   /** Whether this user is the same person as the account: its history and trackers. */
   sharesHistory: boolean;
   /** Undefined follows the main user. */
   trackerSource?: string;
   skipSource?: string | string[];
+  creditsWatched?: boolean;
   watchlistServices?: string[];
   /** Overrides the configuration's stream addon for this user. */
   streamUrl?: string;
@@ -29,6 +35,8 @@ export interface Profile {
   pin?: string;
   viewingHours?: ViewingWindow[];
   downloads?: boolean;
+  /** The Live TV groups picked for this user, as stored. */
+  liveTv?: unknown;
 }
 
 export function defaultUserName(config: any, userUUID: string): string {
@@ -93,10 +101,12 @@ export function listProfiles(config: any, userUUID: string): Profile[] {
     userId: profileUserId(userUUID, null),
     avatar: avatarOf(config?.jellyfinUserAvatar),
     tags: mainTags,
+    hiddenTags: knownTags(config, config?.jellyfinUserHiddenTags),
     ...tagRules(config, mainTags),
     handoffNames: namesOf(config?.jellyfinUserHandoffNames),
     sharesHistory: true,
     pin: isPinHash(config?.jellyfinUserPin) ? config.jellyfinUserPin : undefined,
+    liveTv: config?.jellyfinUserLiveTv,
   }];
   const seen = new Set<string>();
 
@@ -112,14 +122,17 @@ export function listProfiles(config: any, userUUID: string): Profile[] {
       userId: profileUserId(userUUID, id),
       avatar: avatarOf(user.avatar),
       tags,
+      hiddenTags: knownTags(config, user.hiddenTags),
       ...tagRules(config, tags),
       handoffNames: namesOf(user.handoffNames),
       sharesHistory: user.trackers === true,
       trackerSource: typeof user.trackerSource === 'string' ? user.trackerSource : undefined,
       skipSource: typeof user.skipSource === 'string' ? user.skipSource : Array.isArray(user.skipSource) ? user.skipSource.map(String) : undefined,
+      creditsWatched: user.creditsWatched === true,
       watchlistServices: Array.isArray(user.watchlistServices) ? user.watchlistServices.map(String) : undefined,
       streamUrl: typeof user.streamUrl === 'string' && user.streamUrl.trim() ? user.streamUrl.trim() : undefined,
       pin: isPinHash(user.pin) ? user.pin : undefined,
+      liveTv: user.liveTv,
     });
   }
 
@@ -173,7 +186,10 @@ function heldWatchlistServices(held: any, watchlistServices: string[]): string[]
 /** The same catalogs and cap an install URL naming this user's tags would get. */
 export function scopeConfigToProfile(config: any, userUUID: string, id: string | null): any {
   const profile = profileById(config, userUUID, id);
-  if (!profile.id && !profile.tags.length) return config;
+  const liveTv = liveTvPickOf(profile.liveTv);
+  if (!profile.id && !profile.tags.length && !profile.hiddenTags.length) {
+    return liveTv || config?.jellyfinLiveTv ? { ...config, jellyfinLiveTv: liveTv } : config;
+  }
 
   const owner = profile.id ? withAccountOwner(config, profile.id) : config;
   const owns = owner !== config;
@@ -184,17 +200,20 @@ export function scopeConfigToProfile(config: any, userUUID: string, id: string |
         ...held,
         jellyfinProfileId: profile.id,
         jellyfinProfileTags: profile.tags,
+        jellyfinProfileHiddenTags: profile.hiddenTags,
         jellyfinProfileShares: profile.sharesHistory,
         ...(profile.trackerSource
           ? { jellyfinResumeSource: owns ? heldTrackerSource(held, profile.trackerSource) : profile.trackerSource }
           : owns ? { jellyfinResumeSource: 'auto' } : {}),
         ...(profile.skipSource ? { jellyfinSkipSource: profile.skipSource } : {}),
+        jellyfinCreditsWatched: profile.creditsWatched === true,
         ...(profile.watchlistServices
           ? { jellyfinWatchlistServices: owns ? heldWatchlistServices(held, profile.watchlistServices) : profile.watchlistServices }
           : owns ? { jellyfinWatchlistServices: undefined } : {}),
         ...(profile.streamUrl ? { jellyfinStreamUrl: profile.streamUrl } : {}),
       }
-    : { ...config, jellyfinProfileTags: profile.tags };
+    : { ...config, jellyfinProfileTags: profile.tags, jellyfinProfileHiddenTags: profile.hiddenTags };
+  scoped.jellyfinLiveTv = liveTv;
   if (profile.tags.length) {
     const { ageRating, allowUnrated } = resolveInstallFilters(config, { tags: profile.tags });
     if (ageRating) scoped.ageRating = ageRating;
@@ -206,6 +225,11 @@ export function scopeConfigToProfile(config: any, userUUID: string, id: string |
 /** The tags a scoped configuration lists catalogs for; none means all of them. */
 export function profileTags(config: any): string[] {
   return Array.isArray(config?.jellyfinProfileTags) ? config.jellyfinProfileTags : [];
+}
+
+/** The tags whose catalogs and collections a scoped configuration leaves out. */
+export function profileHiddenTags(config: any): string[] {
+  return Array.isArray(config?.jellyfinProfileHiddenTags) ? config.jellyfinProfileHiddenTags : [];
 }
 
 /** The account's state is under the empty key; a separate viewer has its own and no trackers. */
@@ -230,7 +254,9 @@ export function keepsUnderProfileCap(config: any): (item: any) => boolean {
   const unrated = allowsUnrated(config);
   return (item: any) => {
     const type = item?.Type === 'Movie' ? 'movie' : 'series';
-    return passesAgeRating(item?.OfficialRating, type, cap, unrated);
+    // A null CustomRating means no US rating: it stays unrated, never the local one.
+    const rating = item && 'CustomRating' in item ? item.CustomRating : item?.OfficialRating;
+    return passesAgeRating(rating, type, cap, unrated);
   };
 }
 
@@ -243,18 +269,28 @@ export function viewerByName(config: any, userUUID: string, name: unknown): Prof
   const wanted = typeof name === 'string' ? name.trim().toLowerCase() : '';
   if (!wanted) return undefined;
   const matches = (candidate: string) => candidate.trim().toLowerCase() === wanted || personaIdOf(candidate) === wanted;
-  return listProfiles(config, userUUID).find((p) => matches(p.name) || p.handoffNames.some(matches));
+  const profiles = listProfiles(config, userUUID);
+  return profiles.find((p) => matches(p.name) || p.handoffNames.some(matches))
+    ?? profiles.find((p) => p.id !== null && p.id.toLowerCase() === wanted);
 }
+
+// A user card's install link names it by id; one that matches no card must not fall back to the installation.
+const CARD_ID = /^[0-9a-f]{12}$/i;
 
 export function hasNamedViewers(config: any, userUUID: string): boolean {
   const [main, ...others] = listProfiles(config, userUUID);
   return others.length > 0 || main.handoffNames.length > 0;
 }
 
-/** The user a handoff request names: null when it names nobody, undefined when it names nobody here while others could be named. */
+/**
+ * Who a request's `viewer` names. Null when it names nobody, so the request is the
+ * installation's; undefined when it names someone this configuration does not have.
+ */
 export function profileForViewer(config: any, userUUID: string, name: unknown): Profile | null | undefined {
-  if (name === undefined || name === null || (typeof name === 'string' && !name.trim())) return null;
-  if (!hasNamedViewers(config, userUUID)) return null;
+  if (name === undefined || name === null) return null;
+  if (typeof name === 'string' && !name.trim()) return null;
+  const byCardId = typeof name === 'string' && CARD_ID.test(name.trim());
+  if (!byCardId && !hasNamedViewers(config, userUUID)) return null;
   if (typeof name !== 'string') return undefined;
   return viewerByName(config, userUUID, name);
 }
