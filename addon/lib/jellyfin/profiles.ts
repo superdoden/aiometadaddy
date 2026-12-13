@@ -210,7 +210,9 @@ export function scopeConfigToProfile(config: any, userUUID: string, id: string |
         ...(profile.watchlistServices
           ? { jellyfinWatchlistServices: owns ? heldWatchlistServices(held, profile.watchlistServices) : profile.watchlistServices }
           : owns ? { jellyfinWatchlistServices: undefined } : {}),
-        ...(profile.streamUrl ? { jellyfinStreamUrl: profile.streamUrl } : {}),
+        // Jellyfin admin (fork): a user who is the same person plays from the address set for everyone,
+        // as the People page says; an own address left from before v4 is not used.
+        ...(profile.streamUrl && !profile.sharesHistory ? { jellyfinStreamUrl: profile.streamUrl } : {}),
       }
     : { ...config, jellyfinProfileTags: profile.tags, jellyfinProfileHiddenTags: profile.hiddenTags };
   scoped.jellyfinLiveTv = liveTv;

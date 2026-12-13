@@ -10,6 +10,7 @@ import { JellyfinAdminContext, type StreamOption } from "@/contexts/JellyfinAdmi
 import type { AppConfig } from "@/contexts/config";
 import { householdIssue } from "@/lib/cardAccounts";
 import { signRequestsAsAdmin } from "@/lib/adminRequestAuth";
+import { SETTINGS_LAYOUT_NAVIGATE_EVENT } from "@/lib/settingsRoute";
 import { cn } from "@/lib/utils";
 import { JellyfinSettings } from "@/components/sections/JellyfinSettings";
 import { PeopleSettings } from "@/components/sections/PeopleSettings";
@@ -56,6 +57,16 @@ export function AdminJellyfinEditor({ api, uuid, name, alias, streamOptions, onC
   const [tab, setTab] = useState("people");
 
   useEffect(() => signRequestsAsAdmin(api.adminKey), [api.adminKey]);
+
+  // The sections' "Open Jellyfin" / "Open People" links ask the configuration page to switch section; here they switch tab.
+  useEffect(() => {
+    const go = (event: Event) => {
+      const wanted = (event as CustomEvent<{ tab?: string }>).detail?.tab;
+      if (wanted === "jellyfin" || wanted === "people") setTab(wanted);
+    };
+    window.addEventListener(SETTINGS_LAYOUT_NAVIGATE_EVENT, go);
+    return () => window.removeEventListener(SETTINGS_LAYOUT_NAVIGATE_EVENT, go);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;

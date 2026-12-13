@@ -22,6 +22,8 @@ export function streamUrlsOf(config: any): string[] {
   const own = cleanUrl(config?.jellyfinStreamUrl);
   if (own) out.push(own);
   for (const user of Array.isArray(config?.jellyfinUsers) ? config.jellyfinUsers : []) {
+    // A user who is the same person plays from the address above, whatever is left on the card.
+    if (user?.trackers === true) continue;
     const url = cleanUrl(user?.streamUrl);
     if (url) out.push(url);
   }
